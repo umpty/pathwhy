@@ -4,7 +4,7 @@ use std::ffi::OsString;
 use std::path::Path;
 
 use crate::acl::{PosixEntry, Tag, Who};
-use crate::fix::{Advice, Change};
+use crate::fix::{Advice, Change, Holder};
 use crate::judge::{Action, Blocker, Judgement, Note, Platform, Step, Verdict};
 use crate::node::{Enforcement, Kind, Mount, Node};
 use crate::perm::Perm;
@@ -23,6 +23,9 @@ pub(crate) struct Words<'a, N> {
     pub(crate) names: &'a N,
     pub(crate) subject: &'a Subject,
     pub(crate) platform: Platform,
+    /// Where the paths start, when that is not the root of the caller. Then the
+    /// names of the accounts are others too.
+    pub(crate) root: Option<&'a Path>,
 }
 
 impl<N: Names> Words<'_, N> {
@@ -218,6 +221,9 @@ impl<N: Names> Words<'_, N> {
             Rule::MountPoint => format!("a file system is mounted on {name}"),
             Rule::NoName => "the path ends in no name that can be removed".to_owned(),
             Rule::NotExecutable(kind) => format!("{name} is a {}", kind.name()),
+            Rule::TooManyScripts => {
+                format!("{name} is a script, and it is the interpreter of too many others")
+            }
             Rule::NotOpened => {
                 format!("{name} is a socket, which is not opened. Connecting to it takes write")
             }
@@ -273,6 +279,10 @@ impl<N: Names> Words<'_, N> {
             Doubt::KernelLink(path) => {
                 format!("{} leads somewhere else for every process", escape(path))
             }
+            Doubt::LinkToLink(path) => format!(
+                "with a slash at the end, versions of macOS differ about {}, a link to a link",
+                escape(path)
+            ),
             Doubt::AccessList(path) => {
                 format!("the access list of {} cannot be read in full", escape(path))
             }
@@ -293,11 +303,15 @@ impl<N: Names> Words<'_, N> {
             Advice::RunAs { path, uids } => {
                 format!("remove {} as {}", escape(path), self.list(uids))
             }
-            Advice::NoLists { path, mount } => format!(
-                "none for {} alone: {} has no access lists. Give {} to a group they share",
+            Advice::NotAlone { path } => format!(
+                "none for {} alone: macOS would forget who may not enter {}",
                 self.user(self.subject.uid),
-                point(mount),
                 escape(path)
+            ),
+            Advice::NoList { path } => format!(
+                "none for {who} alone: {path} takes no access list. Give it to a group of {who}",
+                who = self.user(self.subject.uid),
+                path = escape(path)
             ),
             Advice::MountOptions(mount) => format!(
                 "mount {} with other options: {} stores no owner or mode",
@@ -307,6 +321,17 @@ impl<N: Names> Words<'_, N> {
             Advice::NeverWritten(mount) => {
                 format!("none: {} cannot be written", point(mount))
             }
+            Advice::MountForProcess(mount) => format!(
+                "start {} with {} mounted for writing",
+                self.subject(),
+                point(mount)
+            ),
+            Advice::OpenElsewhere { path, mount } => format!(
+                "open {} to {} from where {} can be written",
+                escape(path),
+                self.user(self.subject.uid),
+                point(mount)
+            ),
             Advice::ExecuteElsewhere(mount) => {
                 format!("copy it out of {} and execute that", point(mount))
             }
@@ -336,17 +361,17 @@ impl<N: Names> Words<'_, N> {
     pub(crate) fn command(&self, change: &Change) -> Option<Vec<OsString>> {
         let words = |words: &[&str], path: &Path| {
             let mut command: Vec<OsString> = words.iter().map(OsString::from).collect();
-            command.push(path.into());
+            command.push(match self.root {
+                Some(root) => root.join(path.strip_prefix("/").unwrap_or(path)).into(),
+                None => path.into(),
+            });
             command
         };
         Some(match change {
-            Change::Mode {
-                path, class, add, ..
-            } => {
-                let class = match class {
-                    Class::Owner => 'u',
-                    Class::Group => 'g',
-                    Class::Others => 'o',
+            Change::Mode { path, holder, add } => {
+                let class = match holder {
+                    Holder::Owner | Holder::AnyExecute => 'u',
+                    Holder::Group(_) => 'g',
                 };
                 words(&["chmod", &format!("{class}+{}", add.letters())], path)
             }
@@ -358,14 +383,21 @@ impl<N: Names> Words<'_, N> {
                 path,
                 uid,
                 words: rights,
-                is_first,
+                place,
+                is_link,
             } => {
                 let entry = format!("user:{} allow {}", self.names.user(*uid)?, rights.join(","));
-                if *is_first {
-                    words(&["chmod", "+a#", "0", &entry], path)
-                } else {
-                    words(&["chmod", "+a", &entry], path)
+                let mut command = vec!["chmod"];
+                if *is_link {
+                    command.push("-h");
                 }
+                let number = place.map(|place| place.to_string());
+                match &number {
+                    Some(number) => command.extend(["+a#", number]),
+                    None => command.push("+a"),
+                }
+                command.push(&entry);
+                words(&command, path)
             }
             Change::Flag {
                 path,
@@ -401,32 +433,41 @@ impl<N: Names> Words<'_, N> {
     /// Who gains from a change besides the user who asks.
     pub(crate) fn others_who_gain(&self, change: &Change) -> Option<String> {
         match change {
-            Change::Mode {
-                class: Class::Group,
-                gid,
-                ..
-            } => Some(format!("group {}", self.group(*gid))),
-            Change::Mode {
-                class: Class::Others,
-                ..
-            }
-            | Change::Flag { is_back: false, .. }
-            | Change::Remount { is_back: false, .. } => {
+            Change::Mode { holder, .. } => match holder {
+                Holder::Owner => None,
+                Holder::AnyExecute => {
+                    Some("its owner and whoever its access list lets execute it".to_owned())
+                }
+                Holder::Group(gid) => Some(format!("group {}", self.group(*gid))),
+            },
+            Change::Flag { is_back: false, .. } | Change::Remount { is_back: false, .. } => {
                 Some("everybody whom the mode lets".to_owned())
             }
-            Change::Mode { .. }
-            | Change::Entries { .. }
+            Change::Entries { .. }
             | Change::Ace { .. }
             | Change::Flag { .. }
             | Change::Remount { .. } => None,
         }
     }
 
+    /// The name, unless `setfacl` could read it as something else.
+    fn id(&self, number: u32, name: fn(&N, u32) -> Option<String>) -> String {
+        let is_plain = |name: &String| {
+            name.starts_with(|first: char| first.is_ascii_alphabetic() || first == '_')
+                && name
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || b"_-.".contains(&byte))
+        };
+        name(self.names, number)
+            .filter(|name| self.root.is_none() && is_plain(name))
+            .unwrap_or_else(|| number.to_string())
+    }
+
     fn posix(&self, entry: PosixEntry) -> String {
         let has = entry.perm;
         match entry.tag {
-            Tag::User(uid) => format!("u:{}:{has}", id(uid, self.names.user(uid))),
-            Tag::Group(gid) => format!("g:{}:{has}", id(gid, self.names.group(gid))),
+            Tag::User(uid) => format!("u:{}:{has}", self.id(uid, N::user)),
+            Tag::Group(gid) => format!("g:{}:{has}", self.id(gid, N::group)),
             Tag::Owner => format!("u::{has}"),
             Tag::OwningGroup => format!("g::{has}"),
             Tag::Mask => format!("m::{has}"),
@@ -483,17 +524,6 @@ fn set_again(cleared_by: &str) -> String {
             .collect::<Vec<_>>()
             .join(","),
     }
-}
-
-/// The name, unless `setfacl` could read it as something else.
-fn id(number: u32, name: Option<String>) -> String {
-    let is_plain = |name: &String| {
-        name.starts_with(|first: char| first.is_ascii_alphabetic() || first == '_')
-            && name
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || b"_-.".contains(&byte))
-    };
-    name.filter(is_plain).unwrap_or_else(|| number.to_string())
 }
 
 fn point(mount: &Mount) -> String {

@@ -21,7 +21,12 @@ pub fn explain(
     let remedies = if judgement.verdict() == Verdict::Denied {
         match joined_later(world, subject, action, path, account) {
             Some(advice) => vec![Remedy::Advice(advice)],
-            None => remedies(&judgement, subject, world.platform()),
+            None => remedies(
+                &judgement,
+                subject,
+                world.platform(),
+                world.root().is_some(),
+            ),
         }
     } else {
         judgement.notes.extend(surroundings.notes.iter().cloned());

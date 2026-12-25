@@ -32,6 +32,8 @@ fn wrong_usage_exits_with_2_and_says_what_is_wrong() {
         (&["read"], "<PATH>"),
         (&["read", "-"], "standard input"),
         (&["read", ""], "cannot be empty"),
+        (&["read", "--user", "", "/"], "--user"),
+        (&["read", "--group", "", "/"], "--group"),
         (&["read", "--jsn", "/"], "'--json'"),
         (&["read", "--quiet", "--json", "/"], "cannot be used with"),
         (
@@ -74,6 +76,15 @@ fn an_unknown_account_exits_with_3() {
         assert_eq!(output.status.code(), Some(3));
         assert_eq!(text(&output.stderr), message);
     }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn output_that_cannot_be_written_exits_with_3() {
+    let full = std::fs::File::create("/dev/full").unwrap();
+    let output = command().args(["read", "/"]).stdout(full).output().unwrap();
+    assert_eq!(output.status.code(), Some(3));
+    assert!(text(&output.stderr).contains("cannot write the output"));
 }
 
 #[test]

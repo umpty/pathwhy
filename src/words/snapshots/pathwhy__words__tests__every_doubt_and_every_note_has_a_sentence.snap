@@ -11,6 +11,7 @@ hidden: you may not look at /srv/f. Try again as root
 failed: cannot look at /srv/f: Input/output error
 maybe-script: you may not read /srv/f, and if it is a script, its interpreter has a say
 kernel-link: /srv/f leads somewhere else for every process
+link-to-link: with a slash at the end, versions of macOS differ about /srv/f, a link to a link
 access-list: the access list of /srv/f cannot be read in full
 privacy-protection: /srv/f is under the privacy protection of macOS, which decides per program
 integrity-protection: /srv/f is under the system integrity protection of macOS

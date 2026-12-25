@@ -164,7 +164,7 @@ pub(crate) mod tests {
     use crate::sample::{ANN, BOB, DEV, OPS, node, user};
 
     /// What `chmod +a` does: denials come before permissions.
-    pub(crate) fn add_entry(node: &mut Node, uid: u32, words: &[&str], is_first: bool) {
+    pub(crate) fn add_entry(node: &mut Node, uid: u32, words: &[&str], place: Option<usize>) {
         let rights = [
             Right::Read,
             Right::Write,
@@ -181,16 +181,14 @@ pub(crate) mod tests {
                 .filter(|right| right.words().iter().any(|word| words.contains(word)))
                 .collect(),
             only_inherited: false,
+            is_inherited: false,
         };
         let mut entries = match &node.list {
             AccessList::Extended(entries) => entries.clone(),
             _ => Vec::new(),
         };
-        let place = if is_first {
-            0
-        } else {
-            entries.iter().take_while(|known| !known.allows).count()
-        };
+        let place =
+            place.unwrap_or_else(|| entries.iter().take_while(|known| !known.allows).count());
         entries.insert(place, ace);
         node.list = AccessList::Extended(entries);
     }
@@ -201,6 +199,7 @@ pub(crate) mod tests {
             allows,
             rights: rights.to_vec(),
             only_inherited: false,
+            is_inherited: false,
         }
     }
 

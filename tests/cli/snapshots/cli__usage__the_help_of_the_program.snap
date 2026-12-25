@@ -28,4 +28,4 @@ Exit codes:
   0  allowed
   1  denied, for at least one path
   2  wrong usage
-  3  not denied, and something could not be judged or examined
+  3  unknown, because something could not be judged or examined

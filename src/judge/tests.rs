@@ -1,5 +1,5 @@
 use super::*;
-use crate::node::Fuse;
+use crate::node::{Fuse, Kind};
 use crate::sample::{ANN, BOB, DEV, LINUX, Machine, OPS, blockers, node, root, user};
 use crate::subject::Capabilities;
 
@@ -102,6 +102,9 @@ fn only_the_owner_follows_a_link_in_an_open_sticky_directory() {
     assert_eq!(ask(&bob(), Action::Execute, "/tmp/box"), protected);
     assert_eq!(ask(&bob(), Action::Execute, "/tmp/box/."), None);
     assert_eq!(ask(&bob(), Action::Write, "/tmp/box"), None);
+    machine.hide("/srv/box", Unseen::Hidden);
+    let judgement = machine.judge(&bob(), Action::Write, "/tmp/box");
+    assert_eq!(judgement.verdict(), Verdict::Unknown);
     machine.platform = Platform::MacOs;
     let judgement = machine.judge(&bob(), Action::Read, "/tmp/f");
     assert_eq!(judgement.verdict(), Verdict::Allowed);
@@ -355,6 +358,11 @@ fn a_script_takes_its_interpreter_along() {
         refused("/srv/unreadable", Code::EACCES)
     );
     assert_eq!(ask(&root(), "/srv/unreadable"), None);
+    machine.platform = Platform::MacOs;
+    let judgement = machine.judge(&bob(), Action::Execute, "/srv/nested");
+    assert_eq!(blockers(&judgement)[0], ("too-many-scripts", "/srv/good"));
+    let judgement = machine.judge(&bob(), Action::Execute, "/srv/good");
+    assert_eq!(judgement.verdict(), Verdict::Allowed);
 }
 
 #[test]
@@ -446,6 +454,7 @@ fn macos_checks_new_directories_and_deletions_by_their_own_rights() {
         allows,
         rights: vec![right],
         only_inherited: false,
+        is_inherited: false,
     };
     machine.directory("/srv/d", 0o755, ANN, DEV).list = AccessList::Extended(vec![
         entry(true, Right::Append),
@@ -462,4 +471,42 @@ fn macos_checks_new_directories_and_deletions_by_their_own_rights() {
     machine.mount("/srv/d", |mount| mount.enforcement = Enforcement::Server);
     let judgement = machine.judge(&bob(), Action::Delete, "/srv/d/f");
     assert_eq!(judgement.verdict(), Verdict::Unknown);
+}
+
+#[test]
+fn macos_makes_and_deletes_what_is_behind_a_link_with_a_slash() {
+    let mut machine = Machine::new(Platform::MacOs);
+    machine.directory("/srv/box", 0o777, 0, 0);
+    machine.directory("/srv/box/empty", 0o755, 0, 0);
+    machine.link("/srv/link", "box/empty", ANN);
+    machine.link("/srv/loop", "loop", ANN);
+    machine.link("/srv/new", "/srv/box/new", ANN);
+    let judgement = machine.judge(&bob(), Action::Delete, "/srv/link/");
+    assert_eq!(judgement.verdict(), Verdict::Allowed);
+    let judgement = machine.judge(&bob(), Action::Create, "/srv/new/");
+    assert_eq!(judgement.verdict(), Verdict::Allowed);
+    let judgement = machine.judge(&bob(), Action::Create, "/srv/link/");
+    assert_eq!(blockers(&judgement), [("exists", "/srv/box/empty")]);
+    let judgement = machine.judge(&bob(), Action::Delete, "/srv/loop/");
+    assert_eq!(judgement.doubts, [Doubt::LinkToLink("/srv/loop".into())]);
+    machine.platform = LINUX;
+    let judgement = machine.judge(&bob(), Action::Delete, "/srv/link/");
+    assert_eq!(blockers(&judgement), [("not-a-directory", "/srv/link")]);
+}
+
+#[test]
+fn five_scripts_run_one_another_on_linux_and_six_do_not() {
+    let mut machine = Machine::new(LINUX);
+    machine.directory("/bin", 0o755, 0, 0);
+    machine.file("/bin/sh", 0o755, 0, 0);
+    machine.script("/srv/1", "/bin/sh", 0o755);
+    for number in 2..=6 {
+        let program = format!("/srv/{}", number - 1);
+        machine.script(&format!("/srv/{number}"), &program, 0o755);
+    }
+    let judgement = machine.judge(&bob(), Action::Execute, "/srv/5");
+    assert_eq!(judgement.verdict(), Verdict::Allowed);
+    let judgement = machine.judge(&bob(), Action::Execute, "/srv/6");
+    assert_eq!(blockers(&judgement), [("too-many-scripts", "/srv/1")]);
+    assert_eq!(judgement.blockers[0].code, Code::ELOOP);
 }

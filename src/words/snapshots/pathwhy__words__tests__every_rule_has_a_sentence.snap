@@ -21,5 +21,6 @@ not-empty: /srv/box/f is a directory with entries
 mount-point: a file system is mounted on /srv/box/f
 no-name: the path ends in no name that can be removed
 not-executable: /srv/box/f is a socket
+too-many-scripts: /srv/box/f is a script, and it is the interpreter of too many others
 socket: /srv/box/f is a socket, which is not opened. Connecting to it takes write
 unexplained: the kernel refuses it at /srv/box/f, and no rule that can be judged here explains that

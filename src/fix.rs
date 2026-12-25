@@ -10,9 +10,11 @@ use crate::acl::{AccessList, PosixEntry, Right, Tag};
 use crate::judge::{Judgement, Platform};
 use crate::node::{Mount, Node};
 use crate::perm::Perm;
-use crate::rule::{Basis, Class, Rule, Use};
-use crate::rules::{linux, macos};
+use crate::rule::{Basis, Rule, Use};
+use crate::rules::linux;
 use crate::subject::Subject;
+
+mod macos;
 
 /// File systems that make up the owner and mode of a file from mount options.
 const WITHOUT_MODES: [&str; 6] = ["vfat", "msdos", "exfat", "ntfs3", "iso9660", "hfs"];
@@ -20,14 +22,24 @@ const WITHOUT_MODES: [&str; 6] = ["vfat", "msdos", "exfat", "ntfs3", "iso9660", 
 /// File systems that cannot be written at all.
 const NEVER_WRITTEN: [&str; 4] = ["squashfs", "erofs", "iso9660", "cramfs"];
 
+/// Whom new bits of the mode are for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Holder {
+    /// The owner, who is the user that asks.
+    Owner,
+    /// The owner, because macOS executes a file only when its mode has one execute
+    /// bit. Whoever the access list lets execute it can do so from then on.
+    AnyExecute,
+    Group(u32),
+}
+
 /// A change that a command can make.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Change {
-    /// Adds bits to one third of the mode.
+    /// Adds bits to the mode.
     Mode {
         path: PathBuf,
-        class: Class,
-        gid: u32,
+        holder: Holder,
         add: Perm,
     },
     /// Sets entries of a POSIX list. The first one is that of the user, and the
@@ -44,8 +56,11 @@ pub enum Change {
         path: PathBuf,
         uid: u32,
         words: Vec<&'static str>,
-        /// Before every other entry, because one of them denies it.
-        is_first: bool,
+        /// The place in the list, when it is not the one that `chmod +a` finds: before
+        /// an entry that denies it, or at the end of a list in an order that
+        /// `chmod +a` refuses.
+        place: Option<usize>,
+        is_link: bool,
     },
     /// Clears flags, or sets them again after another change.
     Flag {
@@ -70,14 +85,24 @@ pub enum Advice {
         path: PathBuf,
         uids: Vec<u32>,
     },
-    /// The file system has no access lists.
-    NoLists {
+    /// The kernel of macOS would let everybody into the directory with this user.
+    NotAlone {
         path: PathBuf,
-        mount: Rc<Mount>,
+    },
+    /// It takes no access list, or its file system has none.
+    NoList {
+        path: PathBuf,
     },
     /// Owner and mode come from the options of the mount.
     MountOptions(Rc<Mount>),
     NeverWritten(Rc<Mount>),
+    /// Only who starts the process can mount this for writing.
+    MountForProcess(Rc<Mount>),
+    /// The same file has to be opened through another mount, that is not read only.
+    OpenElsewhere {
+        path: PathBuf,
+        mount: Rc<Mount>,
+    },
     /// Execute it from another file system.
     ExecuteElsewhere(Rc<Mount>),
     /// Mount it so that others may use it.
@@ -99,12 +124,21 @@ pub enum Remedy {
 impl Advice {
     /// Whether nothing else helps as long as this is not followed.
     const fn is_whole(&self) -> bool {
-        !matches!(self, Self::AvoidLink(_))
+        !matches!(
+            self,
+            Self::AvoidLink(_) | Self::MountForProcess(_) | Self::OpenElsewhere { .. }
+        )
     }
 }
 
 /// The remedies for everything that refuses, in the order to carry them out.
-pub fn remedies(judgement: &Judgement, subject: &Subject, platform: Platform) -> Vec<Remedy> {
+/// `is_elsewhere` is for a process with mounts of its own.
+pub fn remedies(
+    judgement: &Judgement,
+    subject: &Subject,
+    platform: Platform,
+    is_elsewhere: bool,
+) -> Vec<Remedy> {
     let mut mounts: Vec<Remedy> = Vec::new();
     let mut restored: Vec<Remedy> = Vec::new();
     let mut changes: Vec<Remedy> = Vec::new();
@@ -119,7 +153,13 @@ pub fn remedies(judgement: &Judgement, subject: &Subject, platform: Platform) ->
                 }
                 seen.push(path);
                 let opened = open(path, node, subject, platform, judgement);
-                if opened.iter().any(is_change) {
+                let is_read_only = node.mount.is_read_only || node.mount.is_read_only_everywhere;
+                if is_elsewhere && is_read_only {
+                    changes.push(Remedy::Advice(Advice::OpenElsewhere {
+                        path: path.clone(),
+                        mount: Rc::clone(&node.mount),
+                    }));
+                } else if opened.iter().any(is_change) {
                     if let Some((before, after)) = around_mount(node, platform, judgement)
                         && !mounts.contains(&before)
                     {
@@ -134,11 +174,21 @@ pub fn remedies(judgement: &Judgement, subject: &Subject, platform: Platform) ->
             Rule::Sticky {
                 owner,
                 directory_owner,
-            } => changes.push(unstick(path, *owner, *directory_owner, subject, platform)),
+            } => changes.push(unstick(
+                (path, blocker.node.as_ref()),
+                *owner,
+                *directory_owner,
+                subject,
+                platform,
+            )),
             Rule::Immutable { cleared_by } | Rule::AppendOnly { cleared_by } => {
                 changes.insert(0, clear(path, cleared_by, platform, false));
             }
-            Rule::ReadOnly(mount) => mounts.push(remount(mount, platform, false)),
+            Rule::ReadOnly(mount) => mounts.push(if is_elsewhere {
+                Remedy::Advice(Advice::MountForProcess(Rc::clone(mount)))
+            } else {
+                remount(mount, platform, false)
+            }),
             Rule::NoExec(mount) => {
                 changes.push(Remedy::Advice(Advice::ExecuteElsewhere(Rc::clone(mount))));
             }
@@ -255,16 +305,22 @@ fn open(
         .collect();
     match platform {
         Platform::Linux { .. } => vec![open_on_linux(path, node, subject, &wanted)],
-        Platform::MacOs => open_on_macos(path, node, subject, &wanted, judgement),
+        Platform::MacOs => macos::open(path, node, subject, &wanted, judgement),
     }
 }
 
 /// On macOS an entry that allows the deletion counts for more than the sticky bit.
-fn unstick(path: &Path, owner: u32, holder: u32, subject: &Subject, platform: Platform) -> Remedy {
-    if platform == Platform::MacOs {
-        return allow_deletion(path, subject, false);
+fn unstick(
+    (path, node): (&Path, Option<&Node>),
+    owner: u32,
+    directory_owner: u32,
+    subject: &Subject,
+    platform: Platform,
+) -> Remedy {
+    if let (Platform::MacOs, Some(node)) = (platform, node.filter(|node| macos::has_list(node))) {
+        return macos::allow(path, node, subject, &[(Right::Delete, None)]);
     }
-    let mut uids = vec![owner, holder, 0];
+    let mut uids = vec![owner, directory_owner, 0];
     uids.dedup();
     if uids.first() == Some(&0) {
         uids.truncate(1);
@@ -272,15 +328,6 @@ fn unstick(path: &Path, owner: u32, holder: u32, subject: &Subject, platform: Pl
     Remedy::Advice(Advice::RunAs {
         path: path.to_owned(),
         uids,
-    })
-}
-
-fn allow_deletion(path: &Path, subject: &Subject, is_first: bool) -> Remedy {
-    Remedy::Change(Change::Ace {
-        path: path.to_owned(),
-        uid: subject.uid,
-        words: vec![Right::Delete.word(false)],
-        is_first,
     })
 }
 
@@ -296,29 +343,21 @@ fn open_on_linux(
     if WITHOUT_MODES.contains(&node.mount.kind.as_str()) {
         return Remedy::Advice(Advice::MountOptions(Rc::clone(&node.mount)));
     }
-    let mode = |class, has: Perm| {
+    let mode = |holder, has: Perm| {
         Remedy::Change(Change::Mode {
             path: path.to_owned(),
-            class,
-            gid: node.gid,
+            holder,
             add: missing & !has,
         })
     };
     if node.uid == subject.uid {
-        return mode(Class::Owner, node.owner_has());
+        return mode(Holder::Owner, node.owner_has());
     }
     let entries = match &node.list {
         AccessList::Posix(entries) => entries.as_slice(),
         AccessList::None => &[],
         AccessList::Unsupported | AccessList::Unreadable | AccessList::Extended(_) => {
-            return if subject.is_in(node.gid) {
-                mode(Class::Group, node.group_has())
-            } else {
-                Remedy::Advice(Advice::NoLists {
-                    path: path.to_owned(),
-                    mount: Rc::clone(&node.mount),
-                })
-            };
+            return open_without_list(path, node, subject, missing);
         }
     };
     let perm = linux::rights(node, subject) | missing;
@@ -327,6 +366,21 @@ fn open_on_linux(
         entries: with_entry(entries, subject.uid, perm),
         ends_empty_mask: !entries.is_empty() && node.group_has().is_empty(),
     })
+}
+
+/// Opens it to the group that the user is in already, or to nobody.
+fn open_without_list(path: &Path, node: &Node, subject: &Subject, missing: Perm) -> Remedy {
+    if subject.is_in(node.gid) {
+        Remedy::Change(Change::Mode {
+            path: path.to_owned(),
+            holder: Holder::Group(node.gid),
+            add: missing & !node.group_has(),
+        })
+    } else {
+        Remedy::Advice(Advice::NoList {
+            path: path.to_owned(),
+        })
+    }
 }
 
 /// The entries to set so that this user has `perm` and nobody else gains.
@@ -366,65 +420,6 @@ fn with_entry(entries: &[PosixEntry], uid: u32, perm: Perm) -> Vec<PosixEntry> {
         perm: widened,
     });
     changed
-}
-
-fn open_on_macos(
-    path: &Path,
-    node: &Node,
-    subject: &Subject,
-    wanted: &[(Use, Option<&Basis>)],
-    judgement: &Judgement,
-) -> Vec<Remedy> {
-    let mut add = Perm::NONE;
-    let mut words = Vec::new();
-    let mut is_first = false;
-    let mut remedies = Vec::new();
-    for (purpose, basis) in wanted {
-        let (right, bit) = macos::needs(*purpose);
-        let is_denied = matches!(basis, Some(Basis::Ace { .. }));
-        match basis {
-            Some(Basis::Mode {
-                class: Class::Owner,
-                ..
-            }) => add |= bit,
-            Some(_) if *purpose == Use::Remove => {
-                let entry = judgement.entry.as_ref().map_or(path, |(entry, _)| entry);
-                remedies.push(allow_deletion(entry, subject, is_denied && entry == path));
-            }
-            Some(_) => {
-                words.push(right.word(node.is_directory()));
-                is_first |= is_denied;
-            }
-            // One bit has to be there for anybody to execute it. That of the owner
-            // opens the least.
-            None => {
-                add |= Perm::X;
-                let is_enough = subject.uid == 0 || macos::is_owner(node, subject);
-                if !is_enough {
-                    words.push(right.word(false));
-                }
-            }
-        }
-    }
-    let mut changes = Vec::new();
-    if !add.is_empty() {
-        changes.push(Remedy::Change(Change::Mode {
-            path: path.to_owned(),
-            class: Class::Owner,
-            gid: node.gid,
-            add,
-        }));
-    }
-    if !words.is_empty() {
-        changes.push(Remedy::Change(Change::Ace {
-            path: path.to_owned(),
-            uid: subject.uid,
-            words,
-            is_first,
-        }));
-    }
-    changes.extend(remedies);
-    changes
 }
 
 #[cfg(test)]

@@ -57,7 +57,7 @@ pathwhy write --json /srv/uploads /srv/cache --user www-data
 | 0 | allowed |
 | 1 | denied, for at least one path |
 | 2 | wrong usage |
-| 3 | not denied, and something could not be judged or examined |
+| 3 | unknown, because something could not be judged or examined |
 
 `pathwhy help read` describes the JSON output. `pathwhy completions <shell>` prints a completion script and `pathwhy man` the manual page.
 

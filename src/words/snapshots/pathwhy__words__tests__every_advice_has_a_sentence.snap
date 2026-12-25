@@ -5,9 +5,12 @@ expression: told(lines)
 log in again: bob joined dev and ops after that
 start the process again: bob joined dev and ops after that
 remove /srv/f as ann, uid 4242 or root
-none for bob alone: /srv/m has no access lists. Give /srv/f to a group they share
+none for bob alone: macOS would forget who may not enter /srv/f
+none for bob alone: /srv/f takes no access list. Give it to a group of bob
 mount /srv/m with other options: vfat stores no owner or mode
 none: /srv/m cannot be written
+start bob with /srv/m mounted for writing
+open /srv/f to bob from where /srv/m can be written
 copy it out of /srv/m and execute that
 mount /srv/m again with the option allow_other
 use the path that /srv/f leads to

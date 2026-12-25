@@ -1,9 +1,9 @@
 use proptest::prelude::*;
 
 use super::*;
-use crate::judge::{Action, Verdict};
-use crate::node::Flags;
-use crate::sample::{ANN, BOB, DEV, LINUX, Machine, OPS, root, user};
+use crate::judge::{Action, Verdict, World};
+use crate::node::{Flags, Kind};
+use crate::sample::{ANN, BOB, DEV, LINUX, Machine, OPS, node, root, user};
 use crate::words::Words;
 
 /// The commands and the advice, as they are printed.
@@ -12,6 +12,7 @@ fn told(machine: &Machine, subject: &Subject, action: Action, path: &str) -> Vec
         names: machine,
         subject,
         platform: machine.platform,
+        root: machine.root(),
     };
     machine
         .remedies(subject, action, path)
@@ -115,7 +116,7 @@ fn a_file_system_without_lists_is_opened_to_a_group_at_most() {
     );
     assert_eq!(
         told(&machine, &bob(), Action::Read, "/srv/f"),
-        ["none for bob alone: / has no access lists. Give /srv/f to a group they share"]
+        ["none for bob alone: /srv/f takes no access list. Give it to a group of bob"]
     );
     machine.mount("/srv", |mount| mount.kind = "vfat".to_owned());
     assert_eq!(
@@ -159,6 +160,25 @@ fn flags_and_mounts_are_lifted_and_put_back() {
     assert_eq!(
         told(&machine, &bob(), Action::Write, "/srv/m/log"),
         ["mount -o remount,rw /srv/m"]
+    );
+}
+
+#[test]
+fn a_process_with_files_of_its_own_gets_its_paths_and_numbers() {
+    let mut machine = Machine::new(LINUX);
+    machine.root = Some("/proc/812/root".into());
+    machine.file("/srv/f", 0o600, ANN, DEV);
+    assert_eq!(
+        told(&machine, &bob(), Action::Read, "/srv/f"),
+        ["setfacl -m u:1002:r-- /proc/812/root/srv/f"]
+    );
+    machine.mount("/srv", |mount| mount.is_read_only = true);
+    assert_eq!(
+        told(&machine, &bob(), Action::Write, "/srv/f"),
+        [
+            "start bob with /srv mounted for writing",
+            "open /srv/f to bob from where /srv can be written"
+        ]
     );
 }
 
@@ -254,6 +274,7 @@ fn macos_gets_entries_of_its_own_kind() {
         allows: false,
         rights: vec![Right::Read, Right::Delete],
         only_inherited: false,
+        is_inherited: false,
     };
     machine.file("/srv/d/g", 0o644, ANN, DEV).list = AccessList::Extended(vec![denied]);
     machine.directory("/srv/e", 0o700, ANN, DEV);
@@ -310,6 +331,79 @@ fn macos_gets_entries_of_its_own_kind() {
             "{action:?} {path}"
         );
     }
+}
+
+#[test]
+fn macos_gets_a_place_where_chmod_would_ask_for_one() {
+    use crate::acl::{Ace, Who};
+    let mut machine = Machine::new(Platform::MacOs);
+    machine.directory("/srv/d", 0o1777, ANN, DEV);
+    machine.link("/srv/d/link", "/gone", ANN);
+    let ace = |allows| Ace {
+        who: Who::User(ANN),
+        allows,
+        rights: vec![Right::Write],
+        only_inherited: false,
+        is_inherited: false,
+    };
+    let disordered = AccessList::Extended(vec![ace(true), ace(false)]);
+    machine.file("/srv/d/f", 0o600, ANN, DEV).list = disordered;
+    assert_eq!(
+        told(&machine, &bob(), Action::Read, "/srv/d/f"),
+        ["chmod '+a#' 2 'user:bob allow read' /srv/d/f"]
+    );
+    assert_eq!(
+        told(&machine, &bob(), Action::Delete, "/srv/d/link"),
+        ["chmod -h +a 'user:bob allow delete' /srv/d/link"]
+    );
+}
+
+/// The kernel remembers that a directory is open to everybody when somebody enters
+/// it and no denial was met before the entry that allows it.
+#[test]
+fn macos_is_not_made_to_forget_a_denial() {
+    use crate::acl::{Ace, Who};
+    let mut machine = Machine::new(Platform::MacOs);
+    let deny = |who| Ace {
+        who,
+        allows: false,
+        rights: vec![Right::Execute],
+        only_inherited: false,
+        is_inherited: false,
+    };
+    let told = |machine: &Machine| told(machine, &bob(), Action::Execute, "/srv/d");
+    let mut list = |mode, entries| {
+        machine.directory("/srv/d", mode, ANN, DEV).list = AccessList::Extended(entries);
+        told(&machine)
+    };
+    let refused = ["none for bob alone: macOS would forget who may not enter /srv/d"];
+    assert_eq!(list(0o755, vec![deny(Who::Group(OPS))]), refused);
+    let allowed = |place| {
+        [format!(
+            "chmod '+a#' {place} 'user:bob allow search' /srv/d"
+        )]
+    };
+    assert_eq!(list(0o754, vec![deny(Who::Group(OPS))]), allowed(0));
+    let entries = vec![deny(Who::User(ANN)), deny(Who::Group(OPS))];
+    assert_eq!(list(0o755, entries), allowed(1));
+}
+
+#[test]
+fn macos_devices_take_no_list() {
+    let mut machine = Machine::new(Platform::MacOs);
+    machine.directory("/srv/dev", 0o755, 0, 0);
+    let device = node(Kind::CharacterDevice, 0o600, ANN, OPS);
+    machine.add("/srv/dev/disk", device);
+    let told = |subject: &Subject, action| told(&machine, subject, action, "/srv/dev/disk");
+    assert_eq!(told(&bob(), Action::Read), ["chmod g+r /srv/dev/disk"]);
+    assert_eq!(
+        told(&user(BOB, &[]), Action::Write),
+        ["none for bob alone: /srv/dev/disk takes no access list. Give it to a group of bob"]
+    );
+    assert_eq!(
+        told(&bob(), Action::Delete),
+        ["chmod +a 'user:bob allow delete_child' /srv/dev"]
+    );
 }
 
 #[derive(Debug, Clone)]

@@ -5,11 +5,11 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use crate::acl::AccessList;
-use crate::fix::{Change, Remedy, remedies};
+use crate::fix::{Change, Holder, Remedy, remedies};
 use crate::judge::{Action, Judgement, Platform, Unseen, World, judge};
 use crate::node::{Flags, Kind, Mount, Node};
 use crate::perm::Perm;
-use crate::rule::{Class, Use};
+use crate::rule::Use;
 use crate::subject::{Capabilities, Origin, Subject};
 use crate::words::Names;
 
@@ -31,6 +31,7 @@ pub(crate) struct Machine {
     beginnings: BTreeMap<PathBuf, Vec<u8>>,
     unseen: BTreeMap<PathBuf, Unseen>,
     pub(crate) kernel: Option<bool>,
+    pub(crate) root: Option<PathBuf>,
 }
 
 pub(crate) fn node(kind: Kind, mode: u32, uid: u32, gid: u32) -> Node {
@@ -76,6 +77,7 @@ impl Machine {
             beginnings: BTreeMap::new(),
             unseen: BTreeMap::new(),
             kernel: None,
+            root: None,
         };
         machine.directory("/", 0o755, 0, 0);
         machine.directory("/srv", 0o755, 0, 0);
@@ -130,19 +132,16 @@ impl Machine {
 
     pub(crate) fn remedies(&self, subject: &Subject, action: Action, path: &str) -> Vec<Remedy> {
         let judgement = self.judge(subject, action, path);
-        remedies(&judgement, subject, self.platform)
+        remedies(&judgement, subject, self.platform, self.root.is_some())
     }
 
     /// Does what the command of the change would do.
     pub(crate) fn apply(&mut self, change: &Change) {
         match change {
-            Change::Mode {
-                path, class, add, ..
-            } => {
-                let shift = match class {
-                    Class::Owner => 6,
-                    Class::Group => 3,
-                    Class::Others => 0,
+            Change::Mode { path, holder, add } => {
+                let shift = match holder {
+                    Holder::Owner | Holder::AnyExecute => 6,
+                    Holder::Group(_) => 3,
                 };
                 self.at(path).mode |= add.bits() << shift;
             }
@@ -154,10 +153,11 @@ impl Machine {
                 path,
                 uid,
                 words,
-                is_first,
+                place,
+                ..
             } => {
                 let node = self.at(path);
-                crate::rules::macos::tests::add_entry(node, *uid, words, *is_first);
+                crate::rules::macos::tests::add_entry(node, *uid, words, *place);
             }
             Change::Flag { path, is_back, .. } => {
                 if !is_back {
@@ -208,6 +208,10 @@ impl World for Machine {
 
     fn kernel_allows(&self, _: &Path, _: Use) -> Option<bool> {
         self.kernel
+    }
+
+    fn root(&self) -> Option<&Path> {
+        self.root.as_deref()
     }
 }
 

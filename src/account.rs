@@ -7,8 +7,10 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::fs;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
+use crate::system::read_foreign;
 use crate::words::Names;
 
 /// An account and all its groups, the primary one first.
@@ -59,8 +61,21 @@ pub fn find_group(group: &str) -> Result<u32, Unknown> {
 
 /// The groups of the account with this number, or none when there is no account.
 pub fn groups_of_user(uid: u32) -> Vec<u32> {
+    if cfg!(target_os = "macos") {
+        // Its `id` takes a number, and finding the name first takes as long again.
+        return groups_of(&uid.to_string()).unwrap_or_default();
+    }
     user_name(uid)
         .and_then(|name| groups_of(&name))
+        .unwrap_or_default()
+}
+
+/// The same for a process with a root of its own, which has accounts of its own.
+pub fn groups_of_user_in(root: &Path, uid: u32) -> Vec<u32> {
+    let read = |file: &str| read_foreign(&root.join(&file[1..])).unwrap_or_default();
+    let users = read(USERS);
+    find_field(&users, 2, &uid.to_string(), 0)
+        .and_then(|name| groups_in(&users, &read(GROUPS), &name))
         .unwrap_or_default()
 }
 
@@ -72,16 +87,20 @@ fn groups_of(name: &str) -> Option<Vec<u32>> {
         let groups: Result<Vec<u32>, _> = groups.split_whitespace().map(str::parse).collect();
         groups.ok().filter(|groups| !groups.is_empty())
     });
-    listed.or_else(|| groups_in_files(name))
+    listed.or_else(|| {
+        let users = fs::read_to_string(USERS).ok()?;
+        let groups = fs::read_to_string(GROUPS).unwrap_or_default();
+        groups_in(&users, &groups, name)
+    })
 }
 
-/// For a system without `id`, such as a container that holds one program.
-fn groups_in_files(name: &str) -> Option<Vec<u32>> {
-    let primary = field(USERS, 0, name, 3)?.parse().ok()?;
-    let file = fs::read_to_string(GROUPS).unwrap_or_default();
-    let mut groups = vec![primary];
-    groups.extend(memberships(&file, name).filter(|gid| *gid != primary));
-    Some(groups)
+/// The groups in the text of the two files, for a system without `id`, such as a
+/// container that holds one program.
+fn groups_in(users: &str, groups: &str, name: &str) -> Option<Vec<u32>> {
+    let primary = find_field(users, 0, name, 3)?.parse().ok()?;
+    let mut all = vec![primary];
+    all.extend(memberships(groups, name).filter(|gid| *gid != primary));
+    Some(all)
 }
 
 fn memberships<'a>(file: &'a str, name: &'a str) -> impl Iterator<Item = u32> + 'a {
@@ -167,19 +186,50 @@ fn answer(program: &str, arguments: &[&str]) -> Option<String> {
 /// The names that were looked up, each asked once.
 #[derive(Debug, Default)]
 pub struct Known {
+    /// Where the accounts are, when they are not those of the caller.
+    root: Option<PathBuf>,
     users: RefCell<HashMap<u32, Option<String>>>,
     groups: RefCell<HashMap<u32, Option<String>>>,
+}
+
+impl Known {
+    /// The accounts of the caller, or those in the files under a root.
+    pub fn new(root: Option<&Path>) -> Self {
+        Self {
+            root: root.map(ToOwned::to_owned),
+            ..Self::default()
+        }
+    }
+
+    fn name(&self, id: u32, file: &str, ask: fn(u32) -> Option<String>) -> Option<String> {
+        match &self.root {
+            Some(root) => {
+                let text = read_foreign(&root.join(&file[1..]))?;
+                find_field(&text, 2, &id.to_string(), 0)
+            }
+            None => ask(id),
+        }
+    }
 }
 
 impl Names for Known {
     fn user(&self, uid: u32) -> Option<String> {
         let mut users = self.users.borrow_mut();
-        users.entry(uid).or_insert_with(|| user_name(uid)).clone()
+        users
+            .entry(uid)
+            .or_insert_with(|| {
+                self.name(uid, USERS, user_name)
+                    .or_else(|| (uid == 0).then(|| "root".to_owned()))
+            })
+            .clone()
     }
 
     fn group(&self, gid: u32) -> Option<String> {
         let mut groups = self.groups.borrow_mut();
-        groups.entry(gid).or_insert_with(|| group_name(gid)).clone()
+        groups
+            .entry(gid)
+            .or_insert_with(|| self.name(gid, GROUPS, group_name))
+            .clone()
     }
 }
 
@@ -218,6 +268,23 @@ mod tests {
         assert_eq!(by_name.groups[0], 0);
         assert_eq!(find("0").unwrap(), by_name);
         assert_eq!(Known::default().user(0).as_deref(), Some("root"));
+    }
+
+    #[test]
+    fn a_root_of_its_own_has_accounts_of_its_own() {
+        let root = tempfile::tempdir().unwrap();
+        fs::create_dir(root.path().join("etc")).unwrap();
+        fs::write(root.path().join("etc/passwd"), PASSWD).unwrap();
+        fs::write(root.path().join("etc/group"), GROUP).unwrap();
+        let known = Known::new(Some(root.path()));
+        assert_eq!(known.user(1000).as_deref(), Some("ann"));
+        assert_eq!(known.group(60).as_deref(), Some("dev"));
+        assert_eq!(known.user(1), None);
+        assert_eq!(groups_of_user_in(root.path(), 1000), [50, 60]);
+        assert_eq!(groups_of_user_in(root.path(), 7), Vec::<u32>::new());
+        fs::remove_file(root.path().join("etc/group")).unwrap();
+        std::os::unix::fs::symlink("/etc/group", root.path().join("etc/group")).unwrap();
+        assert_eq!(Known::new(Some(root.path())).group(0), None);
     }
 
     #[test]

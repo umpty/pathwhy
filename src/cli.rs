@@ -6,6 +6,7 @@ use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
+use clap::builder::NonEmptyStringValueParser;
 use clap::{Args, CommandFactory, Parser, Subcommand};
 
 use crate::account::{self, Known};
@@ -29,7 +30,7 @@ Exit codes:
   0  allowed
   1  denied, for at least one path
   2  wrong usage
-  3  not denied, and something could not be judged or examined";
+  3  unknown, because something could not be judged or examined";
 
 const QUESTION_HELP: &str = "\
 A relative path counts from the root of the file system, so every directory above
@@ -53,7 +54,7 @@ Exit codes:
   0  allowed
   1  denied, for at least one path
   2  wrong usage
-  3  not denied, and something could not be judged or examined";
+  3  unknown, because something could not be judged or examined";
 
 /// Explains why a user or process can or cannot read, write, execute, create or delete a path
 #[derive(Debug, Parser)]
@@ -95,11 +96,11 @@ struct Question {
     #[arg(required = true, value_name = "PATH", value_parser = PathParser)]
     paths: Vec<PathBuf>,
     /// Ask for this user, by name or number, instead of for yourself
-    #[arg(long, short, value_name = "USER")]
+    #[arg(long, short, value_name = "USER", value_parser = NonEmptyStringValueParser::new())]
     user: Option<String>,
     /// Ask as if the user were also in this group, by name or number. Can be given
     /// more than once
-    #[arg(long, short, value_name = "GROUP")]
+    #[arg(long, short, value_name = "GROUP", value_parser = NonEmptyStringValueParser::new())]
     group: Vec<String>,
     /// Ask for this running process, with its groups and capabilities, and in the
     /// files that it sees
@@ -212,18 +213,28 @@ fn answer(action: Action, question: &Question) -> Result<u8, Failure> {
         .collect::<Result<_, _>>()?;
     let system = System::new(question.pid);
     let surroundings = System::surroundings(&subject);
-    let names = Known::default();
+    let names = Known::new(system.root());
     let words = Words {
         names: &names,
         subject: &subject,
         platform: system.platform(),
+        root: system.root(),
     };
     let mut out = BufWriter::new(io::stdout().lock());
     let mut code = 0;
     for (place, (given, path)) in question.paths.iter().zip(&paths).enumerate() {
-        let (judgement, remedies) = explain(&system, &subject, action, path, &surroundings, || {
-            account::groups_of_user(subject.uid)
-        });
+        let (judgement, remedies) =
+            explain(
+                &system,
+                &subject,
+                action,
+                path,
+                &surroundings,
+                || match system.root() {
+                    Some(root) => account::groups_of_user_in(root, subject.uid),
+                    None => account::groups_of_user(subject.uid),
+                },
+            );
         match judgement.verdict() {
             Verdict::Allowed => {}
             Verdict::Denied => code = DENIED,

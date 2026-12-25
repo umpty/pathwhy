@@ -2,6 +2,7 @@ use std::rc::Rc;
 
 use super::*;
 use crate::acl::Ace;
+use crate::judge::World;
 use crate::perm::Perm;
 use crate::sample::{ANN, BOB, DEV, LINUX, Machine, OPS, RW, node, root, user};
 use crate::subject::Capability;
@@ -27,6 +28,7 @@ fn every_rule_has_a_sentence() {
         names: &machine,
         subject: &user(BOB, &[OPS]),
         platform: LINUX,
+        root: machine.root(),
     };
     let rules = [
         Rule::NoExecuteBit,
@@ -57,6 +59,7 @@ fn every_rule_has_a_sentence() {
         Rule::MountPoint,
         Rule::NoName,
         Rule::NotExecutable(Kind::Socket),
+        Rule::TooManyScripts,
         Rule::NotOpened,
         Rule::Unexplained,
     ];
@@ -80,6 +83,7 @@ fn every_permission_has_a_sentence() {
             allows,
             rights: Vec::new(),
             only_inherited: false,
+            is_inherited: false,
         },
     };
     let mode = |class, has| Basis::Mode { class, has };
@@ -146,6 +150,7 @@ fn every_permission_has_a_sentence() {
             names: &machine,
             subject: &subject,
             platform,
+            root: machine.root(),
         };
         let step = Step {
             path: "/srv/f".into(),
@@ -169,6 +174,7 @@ fn every_doubt_and_every_note_has_a_sentence() {
         names: &machine,
         subject: &subject,
         platform: LINUX,
+        root: machine.root(),
     };
     let path = || "/srv/f".into();
     let own = Mount {
@@ -194,6 +200,7 @@ fn every_doubt_and_every_note_has_a_sentence() {
         },
         Doubt::MaybeScript(path()),
         Doubt::KernelLink(path()),
+        Doubt::LinkToLink(path()),
         Doubt::AccessList(path()),
         Doubt::Privacy(path()),
         Doubt::Integrity(path()),
@@ -231,6 +238,7 @@ fn every_advice_has_a_sentence() {
             names: &machine,
             subject: &subject,
             platform: LINUX,
+            root: machine.root(),
         };
         lines.push(words.advice(&Advice::NewSession {
             groups: vec![DEV, OPS],
@@ -240,6 +248,7 @@ fn every_advice_has_a_sentence() {
         names: &machine,
         subject: &subject,
         platform: LINUX,
+        root: machine.root(),
     };
     let path = || "/srv/f".into();
     lines.extend(
@@ -248,12 +257,15 @@ fn every_advice_has_a_sentence() {
                 path: path(),
                 uids: vec![ANN, 4242, 0],
             },
-            Advice::NoLists {
-                path: path(),
-                mount: mount("ext2"),
-            },
+            Advice::NotAlone { path: path() },
+            Advice::NoList { path: path() },
             Advice::MountOptions(mount("vfat")),
             Advice::NeverWritten(mount("squashfs")),
+            Advice::MountForProcess(mount("ext4")),
+            Advice::OpenElsewhere {
+                path: path(),
+                mount: mount("ext4"),
+            },
             Advice::ExecuteElsewhere(mount("ext4")),
             Advice::AllowOthers(mount("fuse.sshfs")),
             Advice::AvoidLink(path()),
@@ -271,16 +283,23 @@ fn tells_who_else_gains() {
         names: &machine,
         subject: &user(BOB, &[OPS]),
         platform: LINUX,
+        root: machine.root(),
     };
-    let mode = |class| Change::Mode {
+    let mode = |holder| Change::Mode {
         path: "/srv/f".into(),
-        class,
-        gid: DEV,
-        add: Perm::R,
+        holder,
+        add: Perm::X,
     };
     let gains = |change: &Change| words.others_who_gain(change);
-    assert_eq!(gains(&mode(Class::Owner)), None);
-    assert_eq!(gains(&mode(Class::Group)).as_deref(), Some("group dev"));
+    assert_eq!(gains(&mode(Holder::Owner)), None);
+    assert_eq!(
+        gains(&mode(Holder::Group(DEV))).as_deref(),
+        Some("group dev")
+    );
+    assert_eq!(
+        gains(&mode(Holder::AnyExecute)).as_deref(),
+        Some("its owner and whoever its access list lets execute it")
+    );
     let remount = |is_back| Change::Remount {
         mount: mount("ext4"),
         is_back,

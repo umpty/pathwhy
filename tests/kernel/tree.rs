@@ -7,12 +7,12 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{PermissionsExt, chown, lchown, symlink};
 use std::path::{Path, PathBuf};
 
-use rustix::fs::{CWD, FileType, Mode};
-
 use crate::random::Random;
 use crate::system;
 use crate::worker::{Task, Worker};
 
+/// The name of the program that is tested, next to the trees.
+pub(crate) const PROGRAM: &str = "pathwhy";
 const DIRECTORIES: usize = 9;
 const FILES: usize = 9;
 const LINKS: usize = 5;
@@ -36,6 +36,7 @@ struct Item {
     uid: u32,
     gid: u32,
     list: system::List,
+    has_list: bool,
     flags: system::Flags,
 }
 
@@ -60,6 +61,7 @@ impl Tree {
             uid: 0,
             gid: 0,
             list: system::List::default(),
+            has_list: false,
             flags: system::Flags::default(),
         }];
         for number in 0..DIRECTORIES {
@@ -73,7 +75,16 @@ impl Tree {
                 0 => Kind::Pipe,
                 1 => Kind::Null,
                 2 | 3 => Kind::Script("/bin/sh".into()),
-                4 => Kind::Script(items[random.below(items.len())].path.clone()),
+                4 => {
+                    let programs: Vec<&Item> = items
+                        .iter()
+                        .filter(|item| system::NESTS_SCRIPTS || item.kind == Kind::Program)
+                        .collect();
+                    match programs[..] {
+                        [] => Kind::Program,
+                        _ => Kind::Script(programs[random.below(programs.len())].path.clone()),
+                    }
+                }
                 _ => Kind::Program,
             };
             items.push(Item::random(path, kind, random));
@@ -104,7 +115,7 @@ impl Tree {
             mounts,
         };
         for item in &tree.items {
-            item.make();
+            item.make(&tree.sample());
         }
         tree.mount();
         // Directories last, so that nothing stops the rest from being made.
@@ -129,8 +140,17 @@ impl Tree {
 
     fn free(&self) {
         for (path, _) in &self.mounts {
-            system::restrict(path, &system::Options::default());
+            system::free(path);
         }
+    }
+
+    /// The program that is copied into the trees.
+    fn sample(&self) -> PathBuf {
+        self.root.with_file_name(system::SAMPLE)
+    }
+
+    pub(crate) fn program(&self) -> PathBuf {
+        self.root.with_file_name(PROGRAM)
     }
 
     pub(crate) fn paths(&self) -> Vec<PathBuf> {
@@ -144,9 +164,11 @@ impl Tree {
     /// Whether the entries of the list do not count, because the group bits of the
     /// mode are all zero.
     pub(crate) fn has_empty_mask(&self, path: &Path) -> bool {
-        self.items.iter().any(|item| {
-            path.starts_with(&item.path) && item.list.is_set() && item.mode & 0o070 == 0
-        })
+        system::List::HAS_MASK
+            && self
+                .items
+                .iter()
+                .any(|item| path.starts_with(&item.path) && item.has_list && item.mode & 0o070 == 0)
     }
 
     /// A path to something in the tree, often on a detour.
@@ -161,7 +183,7 @@ impl Tree {
             path.clone_from(&links[random.below(links.len())].path);
         }
         if random.one_in(6) {
-            let name = path.file_name().map(ToOwned::to_owned).unwrap_or_default();
+            let name = path.file_name().map_or_default(ToOwned::to_owned);
             path.push("..");
             path.push(name);
         }
@@ -174,6 +196,9 @@ impl Tree {
         if random.one_in(8) {
             path.push("");
         }
+        if cfg!(target_os = "macos") && (walks_through_a_file(&path) || ends_in_two_links(&path)) {
+            return self.random_path(random, is_new);
+        }
         path
     }
 
@@ -181,14 +206,13 @@ impl Tree {
     pub(crate) fn attempt(&self, worker: &mut Worker, action: &str, path: &Path) -> String {
         let real = path.canonicalize();
         let is_directory = real.as_ref().is_ok_and(|path| path.is_dir());
-        let ends_in_slash = path.as_os_str().as_encoded_bytes().ends_with(b"/");
         match action {
             "read" => worker.run(Task::Read, path),
             "execute" if is_directory => worker.run(Task::Enter, path),
             "execute" => worker.run(Task::Execute, path),
             "write" if is_directory => self.attempt_creation(worker, &path.join("probe"), false),
             "write" => worker.run(Task::Write, path),
-            "create" => self.attempt_creation(worker, path, ends_in_slash),
+            "create" => self.attempt_creation(worker, path, ends_in_slash(path)),
             "delete" => self.attempt_deletion(worker, path),
             other => panic!("unknown action {other}"),
         }
@@ -222,12 +246,14 @@ impl Tree {
     }
 
     fn attempt_deletion(&self, worker: &mut Worker, path: &Path) -> String {
-        // The name itself is not followed, and everything before it is.
+        // The name itself is not followed, except on macOS before a slash.
         let (parent, name) = split(path);
-        let item = parent
-            .canonicalize()
-            .ok()
-            .and_then(|parent| self.item(&parent.join(name)));
+        let place = if cfg!(target_os = "macos") && ends_in_slash(path) {
+            path.canonicalize()
+        } else {
+            parent.canonicalize().map(|parent| parent.join(name))
+        };
+        let item = place.ok().and_then(|place| self.item(&place));
         let is_directory = item.is_some_and(|item| item.kind == Kind::Directory)
             || matches!(name.as_bytes(), b"." | b"..");
         let task = if is_directory {
@@ -237,10 +263,21 @@ impl Tree {
         };
         let answer = worker.run(task, path);
         if answer == "done" {
-            let item = item.expect("only what is in the tree can be deleted");
+            let Some(item) = item else {
+                panic!("{} was deleted and is not in the tree", path.display());
+            };
             self.free();
-            item.make();
+            let parent = item.path.parent().and_then(|parent| self.item(parent));
+            if let Some(parent) = parent {
+                // What is made in it would inherit from its list.
+                system::set_flags(&parent.path, system::Flags::default());
+                system::clear_list(&parent.path);
+            }
+            item.make(&self.sample());
             item.protect();
+            if let Some(parent) = parent {
+                parent.protect();
+            }
             self.restrict();
         }
         answer
@@ -269,6 +306,27 @@ impl Tree {
         }
         fs::remove_dir_all(&self.root).expect("root may do that");
     }
+}
+
+/// Whether a slash follows something that is no directory. Whether macOS refuses
+/// that depends on what its name cache holds at the moment.
+fn walks_through_a_file(path: &Path) -> bool {
+    let bytes = path.as_os_str().as_bytes();
+    let slashes = (1..bytes.len()).filter(|place| bytes[*place] == b'/');
+    slashes
+        .map(|end| Path::new(OsStr::from_bytes(&bytes[..end])))
+        .any(|before| before.metadata().is_ok_and(|found| !found.is_dir()))
+}
+
+/// Whether a slash follows a link to a link. macOS 26 and 27 differ there.
+fn ends_in_two_links(path: &Path) -> bool {
+    let (parent, name) = split(path);
+    let target = parent.join(name).read_link();
+    ends_in_slash(path) && target.is_ok_and(|target| parent.join(target).is_symlink())
+}
+
+fn ends_in_slash(path: &Path) -> bool {
+    path.as_os_str().as_bytes().ends_with(b"/")
 }
 
 /// The directory and the last name, exactly as written.
@@ -311,7 +369,8 @@ impl Item {
                 mode |= 0o777;
             }
         }
-        let list = if random.one_in(2) && matches!(kind, Kind::Directory | Kind::Program) {
+        let has_list = random.one_in(2) && matches!(kind, Kind::Directory | Kind::Program);
+        let list = if has_list {
             system::List::random(random, kind == Kind::Directory)
         } else {
             system::List::default()
@@ -324,6 +383,7 @@ impl Item {
             uid: random.pick(&users),
             gid: random.pick(&groups),
             list,
+            has_list,
             flags: if has_flags {
                 system::Flags::random(random)
             } else {
@@ -332,32 +392,20 @@ impl Item {
         }
     }
 
-    fn make(&self) {
+    fn make(&self, program: &Path) {
         let path = &self.path;
         match &self.kind {
             Kind::Directory => fs::create_dir(path).expect("root may do that"),
             Kind::Program => {
-                fs::copy(system::PROGRAM, path).expect("root may do that");
+                fs::copy(program, path).expect("root may do that");
             }
             Kind::Script(interpreter) => {
                 let mut file = File::create(path).expect("root may do that");
                 writeln!(file, "#!{}\nexit 0", interpreter.display()).expect("there is space");
             }
             Kind::Link(target) => symlink(target, path).expect("root may do that"),
-            Kind::Pipe => rustix::fs::mknodat(CWD, path, FileType::Fifo, Mode::empty(), 0)
-                .expect("root may do that"),
-            Kind::Null => {
-                let null = fs::metadata("/dev/null").expect("every system has it");
-                let device = std::os::unix::fs::MetadataExt::rdev(&null);
-                rustix::fs::mknodat(
-                    CWD,
-                    path,
-                    FileType::CharacterDevice,
-                    Mode::empty(),
-                    device.try_into().expect("it is a small number"),
-                )
-                .expect("root may do that");
-            }
+            Kind::Pipe => system::make_pipe(path),
+            Kind::Null => system::make_null(path),
         }
     }
 
@@ -368,7 +416,9 @@ impl Item {
             return;
         }
         system::set_flags(path, system::Flags::default());
-        system::clear_list(path);
+        if matches!(self.kind, Kind::Directory | Kind::Program | Kind::Script(_)) {
+            system::clear_list(path);
+        }
         chown(path, Some(self.uid), Some(self.gid)).expect("root may do that");
         fs::set_permissions(path, fs::Permissions::from_mode(self.mode)).expect("root may do that");
         self.list.apply(path, self.mode);

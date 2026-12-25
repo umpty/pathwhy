@@ -10,7 +10,7 @@ use serde::Serialize;
 use crate::fix::{Change, Remedy};
 use crate::judge::{Action, Judgement, Step, Verdict};
 use crate::quote::{escape, shell};
-use crate::rule::Answer;
+use crate::rule::{Answer, Rule};
 use crate::subject::{Origin, Subject};
 use crate::words::{Names, Words, kind, note};
 
@@ -54,7 +54,11 @@ pub(crate) fn text<N: Names>(
         let label = if place == 0 { "because" } else { "and" };
         line(out, label, &words.blocker(blocker))?;
     }
-    if verdict == Verdict::Unknown {
+    let is_unexplained = judgement
+        .blockers
+        .iter()
+        .any(|blocker| blocker.rule == Rule::Unexplained);
+    if verdict == Verdict::Unknown || is_unexplained {
         for doubt in &judgement.doubts {
             line(out, "unjudged", &words.doubt(doubt))?;
         }

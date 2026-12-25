@@ -26,8 +26,8 @@ const LIST: &str = "system.posix_acl_access";
 const LONGEST_ATTRIBUTE: usize = 64 * 1024;
 
 pub struct System {
-    /// Where the paths start: `/`, or the root of a process.
-    root: PathBuf,
+    /// The root of a process that does not see the files of the caller.
+    root: Option<PathBuf>,
     /// The table of mounts that belongs to that root.
     table: PathBuf,
     mounts: OnceCell<Mounts>,
@@ -40,13 +40,12 @@ pub struct System {
 impl System {
     /// The files that the caller sees, or those that a process sees.
     pub fn new(process: Option<u32>) -> Self {
-        let (root, table) = match process {
-            None => (PathBuf::from("/"), PathBuf::from("/proc/self/mountinfo")),
-            Some(pid) => (
-                PathBuf::from(format!("/proc/{pid}/root/")),
-                PathBuf::from(format!("/proc/{pid}/mountinfo")),
-            ),
-        };
+        let elsewhere = process.filter(|pid| !sees_the_same_files(*pid));
+        let root = elsewhere.map(|pid| PathBuf::from(format!("/proc/{pid}/root")));
+        let table = elsewhere.map_or_else(
+            || PathBuf::from("/proc/self/mountinfo"),
+            |pid| PathBuf::from(format!("/proc/{pid}/mountinfo")),
+        );
         let setting = |name: &str| -> u8 { number(&format!("/proc/sys/fs/{name}")).unwrap_or(0) };
         let is_partial = ["/proc/self/uid_map", "/proc/self/gid_map"]
             .iter()
@@ -153,7 +152,11 @@ impl System {
     }
 
     fn real(&self, path: &Path) -> PathBuf {
-        self.root.join(path.strip_prefix("/").unwrap_or(path))
+        match &self.root {
+            // With a slash at the end, because the root of a process is a link.
+            Some(root) => root.join(path.strip_prefix("/").unwrap_or(path)),
+            None => path.to_owned(),
+        }
     }
 
     fn mounts(&self) -> &Mounts {
@@ -162,9 +165,27 @@ impl System {
     }
 }
 
+/// Whether a process has the root and the mounts of the caller.
+fn sees_the_same_files(pid: u32) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let identity = |path: String| {
+        fs::metadata(path)
+            .ok()
+            .map(|found| (found.dev(), found.ino()))
+    };
+    ["root", "ns/mnt"].iter().all(|what| {
+        let own = identity(format!("/proc/self/{what}"));
+        own.is_some() && own == identity(format!("/proc/{pid}/{what}"))
+    })
+}
+
 impl World for System {
     fn platform(&self) -> Platform {
         self.platform
+    }
+
+    fn root(&self) -> Option<&Path> {
+        self.root.as_deref()
     }
 
     fn look(&self, path: &Path) -> Result<Node, Unseen> {

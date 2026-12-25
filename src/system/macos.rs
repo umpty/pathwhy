@@ -154,11 +154,7 @@ impl World for System {
             mode: mode & 0o7777,
             uid: found.st_uid,
             gid: found.st_gid,
-            list: if kind == Kind::Link {
-                AccessList::None
-            } else {
-                list::read(path)
-            },
+            list: list::read(path),
             flags: Flags {
                 immutable: words(
                     [
