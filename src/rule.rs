@@ -99,6 +99,7 @@ pub enum Code {
     EOPNOTSUPP,
     EPERM,
     EROFS,
+    ETXTBSY,
 }
 
 impl Code {
@@ -118,6 +119,7 @@ impl Code {
             Self::EOPNOTSUPP => "EOPNOTSUPP",
             Self::EPERM => "EPERM",
             Self::EROFS => "EROFS",
+            Self::ETXTBSY => "ETXTBSY",
         }
     }
 }
@@ -146,6 +148,18 @@ pub enum Rule {
     ReadOnly(Rc<Mount>),
     NoExec(Rc<Mount>),
     NoDevices(Rc<Mount>),
+    /// A part of a file system that is read only, such as a snapshot of btrfs.
+    Frozen,
+    /// The kernel swaps to it.
+    Swap,
+    /// It has fs-verity, which keeps it as it is.
+    Sealed,
+    /// A mount with `nosymfollow`.
+    NoLinks(Rc<Mount>),
+    /// systemd put an empty file or directory in its place for this process.
+    HiddenBySystemd(Rc<Mount>),
+    /// Neither a program nor a script that names its interpreter.
+    NoProgram,
     /// `fs.protected_symlinks`.
     ProtectedLink {
         owner: u32,
@@ -188,6 +202,12 @@ impl Rule {
             Self::ReadOnly(_) => "read-only-mount",
             Self::NoExec(_) => "noexec-mount",
             Self::NoDevices(_) => "nodev-mount",
+            Self::Frozen => "read-only-snapshot",
+            Self::Swap => "swap-file",
+            Self::Sealed => "fs-verity",
+            Self::NoLinks(_) => "nosymfollow-mount",
+            Self::HiddenBySystemd(_) => "hidden-by-systemd",
+            Self::NoProgram => "no-program",
             Self::ProtectedLink { .. } => "protected-symlink",
             Self::Private { .. } => "private-mount",
             Self::Missing => "missing",
@@ -218,6 +238,20 @@ pub enum Doubt {
     FileSystem(Rc<Mount>),
     /// Capabilities that may not count for this file.
     UserNamespace(PathBuf),
+    /// The owner or the group is one without a number here, or may be one.
+    Owner(PathBuf),
+    /// Who may make or remove files under a mount with mapped ids.
+    MappedMount(Rc<Mount>),
+    /// Nothing says which file system holds it, and how that is mounted.
+    UnknownMount(PathBuf),
+    /// A control group can refuse a device.
+    Device(PathBuf),
+    /// The path to it has become longer than one that can be looked up at once.
+    TooDeep(PathBuf),
+    /// The interpreter has no path, and is looked for where the process stands.
+    RelativeProgram { file: PathBuf, program: PathBuf },
+    /// A program for another processor, or in a format that the system may know.
+    Format(PathBuf),
     /// The caller cannot look at it.
     Hidden(PathBuf),
     /// Looking at it failed.
@@ -246,6 +280,13 @@ impl Doubt {
             Self::SecurityModule { .. } => "security-module",
             Self::FileSystem(_) => "file-system",
             Self::UserNamespace(_) => "user-namespace",
+            Self::Owner(_) => "unknown-owner",
+            Self::MappedMount(_) => "mapped-mount",
+            Self::UnknownMount(_) => "unknown-mount",
+            Self::Device(_) => "device",
+            Self::TooDeep(_) => "too-deep",
+            Self::RelativeProgram { .. } => "relative-interpreter",
+            Self::Format(_) => "format",
             Self::Hidden(_) => "hidden",
             Self::Failed { .. } => "failed",
             Self::MaybeScript(_) => "maybe-script",

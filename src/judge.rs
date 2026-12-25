@@ -84,6 +84,9 @@ impl Platform {
 pub enum Unseen {
     Missing,
     TooLong,
+    /// The path to it is longer than one that can be looked up at once, although
+    /// the kernel gets there in several steps.
+    TooDeep,
     /// The caller may not look.
     Hidden,
     /// Only the user who mounted it may look.
@@ -99,11 +102,22 @@ pub trait World {
     /// Where a link points to.
     fn target(&self, path: &Path) -> Result<PathBuf, Unseen>;
     fn is_empty(&self, directory: &Path) -> Result<bool, Unseen>;
-    /// The first bytes of a file, enough for the line that names an interpreter.
-    fn beginning(&self, file: &Path) -> Result<Vec<u8>, Unseen>;
-    /// What the kernel answers when the caller asks for itself, where that is a
-    /// full answer to the question.
-    fn kernel_allows(&self, path: &Path, purpose: Use) -> Option<bool>;
+    /// Some bytes of a file, fewer where it ends.
+    fn read(&self, file: &Path, from: u64, length: usize) -> Result<Vec<u8>, Unseen>;
+    /// What the kernel answers to the subject, where it can be asked.
+    fn ask_kernel(&self, subject: &Subject, path: &Path, purpose: Use) -> Option<Result<(), Code>>;
+    /// Where the subject stands, when that is known.
+    fn standing(&self, _subject: &Subject) -> Option<PathBuf> {
+        None
+    }
+    /// Whether the kernel swaps to this file now.
+    fn is_swap(&self, _path: &Path) -> bool {
+        false
+    }
+    /// Whether it is certain that no format of programs was added to the kernel.
+    fn has_only_known_formats(&self) -> bool {
+        false
+    }
     /// Where the paths start, when that is not the root of the caller.
     fn root(&self) -> Option<&Path> {
         None
@@ -148,6 +162,12 @@ pub enum Note {
     KernelAgrees,
     /// A program with an `AppArmor` profile can be refused more.
     Profiles,
+    /// What the kernel starts to load a program.
+    Loader { program: PathBuf, loader: PathBuf },
+    /// The file is not there, and making it is another question.
+    AskCreate(PathBuf),
+    /// The process has a directory for temporary files of its own.
+    OwnTemporary { point: PathBuf, by_systemd: bool },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -193,73 +213,89 @@ impl Judgement {
     }
 }
 
-/// Answers whether the subject may do this with an absolute path. `doubts` are
-/// those about the whole system.
+/// What is asked about one path.
+#[derive(Debug, Clone, Copy)]
+pub struct Question<'a> {
+    pub action: Action,
+    /// From the root of the file system.
+    pub path: &'a Path,
+    /// As a program would hand it to the kernel.
+    pub given: &'a Path,
+}
+
+/// Answers whether the subject may do this. `doubts` are those about the whole
+/// system.
 pub fn judge(
     world: &impl World,
     subject: &Subject,
-    action: Action,
-    path: &Path,
+    question: Question<'_>,
     doubts: &[Doubt],
 ) -> Judgement {
-    let mut walk = Walk {
-        world,
-        subject,
-        platform: world.platform(),
-        judgement: Judgement::default(),
-        links: 0,
-        went_behind: false,
-    };
-    let asked = walk.run(action, path);
+    let mut walk = Walk::new(world, subject);
+    let asked = walk.run(question);
     let mut judgement = walk.judgement;
     if judgement.blockers.is_empty() {
         if let Some((path, node, _)) = &asked {
             judgement.doubts.extend(world.doubt_about(path, node));
         }
         judgement.doubts.extend_from_slice(doubts);
-        if subject.origin == Origin::Caller
-            && let Some((place, node, purpose)) = asked
-        {
-            compare_with_kernel(world, &mut judgement, place, node, purpose);
+        if let Some(asked) = asked {
+            compare_with_kernel(world, subject, &mut judgement, asked);
         }
     }
     judgement
 }
 
-/// Lets the kernel answer for the caller. It knows what cannot be judged from
-/// outside, though not which rule decides.
+/// Lets the kernel answer too. It knows what cannot be judged from outside, though
+/// not which rule decides.
 fn compare_with_kernel(
     world: &impl World,
+    subject: &Subject,
     judgement: &mut Judgement,
-    path: PathBuf,
-    node: Node,
-    purpose: Use,
+    (path, node, purpose): (PathBuf, Node, Use),
 ) {
-    match world.kernel_allows(&path, purpose) {
-        Some(true) if !matches!(purpose, Use::AddFile | Use::AddDirectory | Use::Remove) => {
+    match world.ask_kernel(subject, &path, purpose) {
+        Some(Ok(())) if !matches!(purpose, Use::AddFile | Use::AddDirectory | Use::Remove) => {
             let before = judgement.doubts.len();
-            judgement.doubts.retain(|doubt| !is_settled(doubt));
+            let is_caller = subject.origin == Origin::Caller;
+            judgement
+                .doubts
+                .retain(|doubt| !is_settled(doubt, &path, is_caller));
             if judgement.doubts.len() < before {
                 judgement.notes.push(Note::KernelAgrees);
             }
         }
-        Some(false) => judgement.blockers.push(Blocker {
+        // Without a number for the new file it fails with another error than this one.
+        Some(Err(_))
+            if judgement
+                .doubts
+                .iter()
+                .any(|doubt| matches!(doubt, Doubt::MappedMount(_))) => {}
+        Some(Err(code)) => judgement.blockers.push(Blocker {
             path,
             node: Some(node),
             rule: Rule::Unexplained,
-            code: Code::EACCES,
+            code,
         }),
-        Some(true) | None => {}
+        Some(Ok(())) | None => {}
     }
 }
 
-/// Whether the answer of the kernel to `access` covers this. `AppArmor` and the
-/// privacy protection of macOS decide only when a file is opened.
-fn is_settled(doubt: &Doubt) -> bool {
+/// Whether the answer of the kernel to `access` covers this. It was asked about the
+/// path without links, so a doubt about a link stays. `AppArmor` and the privacy
+/// protection of macOS decide only when a file is opened. For somebody else it was
+/// asked from the security context and the control group of the caller.
+fn is_settled(doubt: &Doubt, asked: &Path, is_caller: bool) -> bool {
     match doubt {
-        Doubt::SecurityModule { name, .. } => *name != "AppArmor",
-        Doubt::FileSystem(mount) => mount.enforcement == Enforcement::Server,
-        Doubt::UserNamespace(_) | Doubt::AccessList(_) => true,
+        Doubt::SecurityModule { name, .. } => is_caller && *name != "AppArmor",
+        Doubt::Device(_) => is_caller,
+        Doubt::FileSystem(mount) => {
+            mount.enforcement == Enforcement::Server && asked.starts_with(&mount.point)
+        }
+        Doubt::Owner(path)
+        | Doubt::AccessList(path)
+        | Doubt::UserNamespace(path)
+        | Doubt::UnknownMount(path) => asked.starts_with(path),
         _ => false,
     }
 }

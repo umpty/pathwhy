@@ -1,0 +1,9 @@
+---
+source: src/words/tests.rs
+expression: told(lines)
+---
+change ProtectHome or InaccessiblePaths in app.service. Opening /home to bob does not help
+change ProtectHome or InaccessiblePaths in app.service. Opening /run/user to bob does not help
+change InaccessiblePaths in app.service. Opening /srv/x to bob does not help
+change ProtectKernelLogs in app.service. Opening /dev/kmsg to bob does not help
+change ProtectKernelModules in app.service. Opening /usr/lib/modules to bob does not help

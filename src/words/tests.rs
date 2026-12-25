@@ -45,6 +45,12 @@ fn every_rule_has_a_sentence() {
         Rule::ReadOnly(mount("ext4")),
         Rule::NoExec(mount("ext4")),
         Rule::NoDevices(mount("ext4")),
+        Rule::Frozen,
+        Rule::Swap,
+        Rule::Sealed,
+        Rule::NoLinks(mount("ext4")),
+        Rule::HiddenBySystemd(mount("tmpfs")),
+        Rule::NoProgram,
         Rule::ProtectedLink { owner: ANN },
         Rule::Private {
             owner: ANN,
@@ -197,6 +203,16 @@ fn every_doubt_and_every_note_has_a_sentence() {
         Doubt::FileSystem(mount("nfs4")),
         Doubt::FileSystem(Rc::new(own)),
         Doubt::UserNamespace(path()),
+        Doubt::Owner(path()),
+        Doubt::MappedMount(mount("ext4")),
+        Doubt::UnknownMount(path()),
+        Doubt::Device(path()),
+        Doubt::TooDeep(path()),
+        Doubt::RelativeProgram {
+            file: path(),
+            program: "python3".into(),
+        },
+        Doubt::Format(path()),
         Doubt::Hidden(path()),
         Doubt::Failed {
             path: path(),
@@ -218,6 +234,19 @@ fn every_doubt_and_every_note_has_a_sentence() {
         Note::ProtectedFile {
             path: path(),
             setting: "fs.protected_regular",
+        },
+        Note::Loader {
+            program: path(),
+            loader: "/lib/ld.so".into(),
+        },
+        Note::AskCreate("/srv/a b".into()),
+        Note::OwnTemporary {
+            point: "/tmp".into(),
+            by_systemd: true,
+        },
+        Note::OwnTemporary {
+            point: "/tmp".into(),
+            by_systemd: false,
         },
         Note::KernelAgrees,
         Note::Profiles,
@@ -265,6 +294,14 @@ fn every_advice_has_a_sentence() {
             Advice::NoList { path: path() },
             Advice::MountOptions(mount("vfat")),
             Advice::NeverWritten(mount("squashfs")),
+            Advice::Snapshot(path()),
+            Advice::EndSwap(path()),
+            Advice::Replace(path()),
+            Advice::UnitSetting(mount("tmpfs")),
+            Advice::LetUnitWrite {
+                path: path(),
+                unit: "app.service".to_owned(),
+            },
             Advice::MountForProcess(mount("ext4")),
             Advice::OpenElsewhere {
                 path: path(),
@@ -314,4 +351,34 @@ fn tells_who_else_gains() {
         Some("everybody whom the mode lets")
     );
     assert_eq!(gains(&remount(true)), None);
+}
+
+#[test]
+fn the_setting_that_hides_a_place_is_named() {
+    let machine = Machine::new(LINUX);
+    let subject = Subject {
+        origin: Origin::Process(812),
+        unit: Some("app.service".to_owned()),
+        ..user(BOB, &[OPS])
+    };
+    let words = Words {
+        names: &machine,
+        subject: &subject,
+        platform: LINUX,
+        root: machine.root(),
+    };
+    let lines = [
+        "/home",
+        "/run/user",
+        "/srv/x",
+        "/dev/kmsg",
+        "/usr/lib/modules",
+    ]
+    .map(|point| {
+        words.advice(&Advice::UnitSetting(Rc::new(Mount {
+            point: point.into(),
+            ..Mount::default()
+        })))
+    });
+    insta::assert_snapshot!(told(lines));
 }

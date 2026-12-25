@@ -1,7 +1,8 @@
 use super::*;
-use crate::node::{Fuse, Kind};
+use crate::node::{Fuse, Kind, Meaning};
+use crate::program::tests::{for_another, with_loader};
 use crate::sample::{ANN, BOB, DEV, LINUX, Machine, OPS, blockers, node, root, user};
-use crate::subject::Capabilities;
+use crate::subject::{Capabilities, Reach};
 
 fn bob() -> Subject {
     user(BOB, &[OPS])
@@ -142,7 +143,7 @@ fn deleting_is_a_question_about_the_directory() {
     let by_root = machine.judge(&root(), Action::Delete, "/tmp/ann");
     assert_eq!(by_root.verdict(), Verdict::Allowed);
     let elsewhere = Subject {
-        is_in_other_namespace: true,
+        reach: Reach::Unknown,
         ..root()
     };
     machine.file("/tmp/other", 0o666, ANN, DEV);
@@ -430,9 +431,14 @@ fn the_kernel_settles_doubts_about_the_caller() {
         profile: None,
     };
     let ask = |machine: &Machine, action, path: &str, doubt| {
-        judge(machine, &caller(), action, Path::new(path), &[doubt])
+        let question = Question {
+            action,
+            path: Path::new(path),
+            given: Path::new(path),
+        };
+        judge(machine, &caller(), question, &[doubt])
     };
-    machine.kernel = Some(true);
+    machine.kernel = Some(Ok(()));
     let settled = ask(&machine, Action::Read, "/srv/f", module("SELinux"));
     assert_eq!(settled.verdict(), Verdict::Allowed);
     assert_eq!(settled.notes, [Note::KernelAgrees]);
@@ -440,7 +446,7 @@ fn the_kernel_settles_doubts_about_the_caller() {
     assert_eq!(open.verdict(), Verdict::Unknown);
     let create = ask(&machine, Action::Create, "/srv/open/new", module("SELinux"));
     assert_eq!(create.verdict(), Verdict::Unknown);
-    machine.kernel = Some(false);
+    machine.kernel = Some(Err(Code::EACCES));
     let refused = ask(&machine, Action::Read, "/srv/f", module("SELinux"));
     assert_eq!(blockers(&refused), [("unexplained", "/srv/f")]);
     machine.kernel = None;
@@ -512,4 +518,312 @@ fn five_scripts_run_one_another_on_linux_and_six_do_not() {
     let judgement = machine.judge(&bob(), Action::Execute, "/srv/6");
     assert_eq!(blockers(&judgement), [("too-many-scripts", "/srv/1")]);
     assert_eq!(judgement.blockers[0].code, Code::ELOOP);
+}
+
+fn verdict_of(machine: &Machine, subject: &Subject, action: Action, path: &str) -> Verdict {
+    machine.judge(subject, action, path).verdict()
+}
+
+/// The owner of a directory may follow every link in it and remove everything.
+#[test]
+fn the_owner_of_an_open_sticky_directory_is_trusted_there() {
+    let mut machine = Machine::new(LINUX);
+    machine.directory("/srv/box", 0o1777, ANN, DEV);
+    machine.file("/srv/f", 0o666, 0, 0);
+    machine.link("/srv/box/ann", "/srv/f", ANN);
+    machine.link("/srv/box/bob", "/srv/f", BOB);
+    machine.file("/srv/box/theirs", 0o644, BOB, OPS);
+    let ask = |subject, action, path| verdict_of(&machine, subject, action, path);
+    let stranger = user(1003, &[]);
+    let read = Action::Read;
+    assert_eq!(ask(&stranger, read, "/srv/box/ann"), Verdict::Allowed);
+    assert_eq!(ask(&stranger, read, "/srv/box/bob"), Verdict::Denied);
+    let delete = Action::Delete;
+    let ann = user(ANN, &[]);
+    assert_eq!(ask(&ann, delete, "/srv/box/theirs"), Verdict::Allowed);
+    assert_eq!(ask(&stranger, delete, "/srv/box/theirs"), Verdict::Denied);
+}
+
+#[test]
+fn owners_without_a_number_are_not_taken_for_one_another() {
+    const FOREIGN: &[Meaning] = &[Meaning::Foreign];
+    const EITHER: &[Meaning] = &[Meaning::Itself, Meaning::Foreign];
+    let mut machine = Machine::new(LINUX);
+    machine.file("/srv/f", 0o666, 0, 0);
+    machine.directory("/srv/box", 0o1777, 65534, 0).uid_means = FOREIGN;
+    machine.link("/srv/box/link", "/srv/f", 65534).uid_means = FOREIGN;
+    machine.file("/srv/box/f", 0o666, 65534, 0).uid_means = EITHER;
+    let link = machine.judge(&bob(), Action::Read, "/srv/box/link");
+    assert_eq!(link.doubts, [Doubt::Owner("/srv/box/link".into())]);
+    let nobody = user(65534, &[]);
+    let ask = |subject| verdict_of(&machine, subject, Action::Delete, "/srv/box/f");
+    assert_eq!(ask(&nobody), Verdict::Unknown);
+    assert_eq!(ask(&bob()), Verdict::Denied);
+}
+
+#[test]
+fn a_mount_that_no_table_names_is_not_guessed_at() {
+    let mut machine = Machine::new(LINUX);
+    machine.directory("/srv/box", 0o777, 0, 0);
+    machine.file("/srv/f", 0o777, 0, 0);
+    machine.mount("/", |mount| *mount = Mount::unknown());
+    for (action, path) in [
+        (Action::Read, "/srv/f"),
+        (Action::Write, "/srv/f"),
+        (Action::Execute, "/srv/f"),
+        (Action::Create, "/srv/box/new"),
+        (Action::Delete, "/srv/f"),
+    ] {
+        let judgement = machine.judge(&root(), action, path);
+        assert_eq!(
+            judgement.doubts,
+            [Doubt::UnknownMount("/".into())],
+            "{path}"
+        );
+    }
+    machine.kernel = Some(Ok(()));
+    let judgement = machine.judge(&root(), Action::Read, "/srv/f");
+    assert_eq!(judgement.verdict(), Verdict::Allowed);
+    let judgement = machine.judge(&root(), Action::Create, "/srv/box/new");
+    assert_eq!(judgement.verdict(), Verdict::Unknown);
+}
+
+#[test]
+fn a_snapshot_is_never_written() {
+    let mut machine = Machine::new(LINUX);
+    machine.directory("/srv/box", 0o777, 0, 0).is_frozen = true;
+    machine.file("/srv/box/f", 0o600, ANN, DEV).is_frozen = true;
+    let ask = |action, path| {
+        let judgement = machine.judge(&bob(), action, path);
+        judgement.blockers.first().map(|blocker| blocker.code)
+    };
+    assert_eq!(ask(Action::Write, "/srv/box/f"), Some(Code::EROFS));
+    assert_eq!(ask(Action::Create, "/srv/box/new"), Some(Code::EROFS));
+    assert_eq!(ask(Action::Delete, "/srv/box/f"), Some(Code::EROFS));
+    assert_eq!(ask(Action::Read, "/srv/box/f"), Some(Code::EACCES));
+    assert_eq!(ask(Action::Read, "/srv/box"), None);
+}
+
+#[test]
+fn a_mount_can_refuse_to_follow_links() {
+    let mut machine = Machine::new(LINUX);
+    machine.directory("/srv/m", 0o755, 0, 0);
+    machine.directory("/srv/m/d", 0o755, 0, 0);
+    machine.file("/srv/m/d/f", 0o644, 0, 0);
+    machine.link("/srv/m/link", "d/f", 0);
+    machine.link("/srv/m/way", "d", 0);
+    machine.link("/srv/in", "m/d/f", 0);
+    machine.mount("/srv/m", |mount| mount.follows_no_links = true);
+    let ask = |path| blockers(&machine.judge(&root(), Action::Read, path)).len();
+    assert_eq!(ask("/srv/m/link"), 1);
+    assert_eq!(ask("/srv/m/way/f"), 1);
+    assert_eq!(ask("/srv/m/d/f"), 0);
+    assert_eq!(ask("/srv/in"), 0);
+    let judgement = machine.judge(&root(), Action::Read, "/srv/m/way/f");
+    assert_eq!(blockers(&judgement), [("nosymfollow-mount", "/srv/m/way")]);
+    assert_eq!(judgement.blockers[0].code, Code::ELOOP);
+}
+
+#[test]
+fn a_mount_with_mapped_ids_may_have_no_number_for_a_new_file() {
+    let mut machine = Machine::new(LINUX);
+    machine.directory("/srv/m", 0o777, 0, 0);
+    machine.file("/srv/m/f", 0o644, ANN, DEV);
+    machine.mount("/srv/m", |mount| mount.maps_ids = true);
+    let ask = |action, path| verdict_of(&machine, &bob(), action, path);
+    assert_eq!(ask(Action::Read, "/srv/m/f"), Verdict::Allowed);
+    assert_eq!(ask(Action::Create, "/srv/m/new"), Verdict::Unknown);
+    assert_eq!(ask(Action::Delete, "/srv/m/f"), Verdict::Allowed);
+    machine.file("/srv/m/g", 0o644, 65534, DEV).uid_means = &[Meaning::Itself, Meaning::Unmapped];
+    let judgement = machine.judge(&bob(), Action::Delete, "/srv/m/g");
+    assert_eq!(judgement.doubts, [Doubt::Owner("/srv/m/g".into())]);
+}
+
+#[test]
+fn a_control_group_can_refuse_all_but_the_common_devices() {
+    let mut machine = Machine::new(LINUX);
+    for (path, kind, device) in [
+        ("/srv/null", Kind::CharacterDevice, (1, 3)),
+        ("/srv/pts", Kind::CharacterDevice, (136, 7)),
+        ("/srv/fuse", Kind::CharacterDevice, (10, 229)),
+        ("/srv/disk", Kind::BlockDevice, (1, 3)),
+    ] {
+        machine.add(path, node(kind, 0o666, 0, 0)).device = Some(device);
+    }
+    let ask = |subject: &Subject, path| verdict_of(&machine, subject, Action::Read, path);
+    assert_eq!(ask(&bob(), "/srv/null"), Verdict::Allowed);
+    assert_eq!(ask(&bob(), "/srv/pts"), Verdict::Allowed);
+    assert_eq!(ask(&bob(), "/srv/fuse"), Verdict::Unknown);
+    assert_eq!(ask(&bob(), "/srv/disk"), Verdict::Unknown);
+    machine.kernel = Some(Ok(()));
+    let ask = |subject: &Subject| verdict_of(&machine, subject, Action::Write, "/srv/fuse");
+    assert_eq!(ask(&bob()), Verdict::Unknown);
+    assert_eq!(ask(&caller()), Verdict::Allowed);
+}
+
+#[test]
+fn only_a_path_that_is_given_too_long_is_refused() {
+    let mut machine = Machine::new(LINUX);
+    machine.file("/srv/f", 0o644, 0, 0);
+    let long = format!("/{}srv/f", "./".repeat(3000));
+    let ask = |given: &str| {
+        let question = Question {
+            action: Action::Read,
+            path: Path::new(&long),
+            given: Path::new(given),
+        };
+        judge(&machine, &bob(), question, &[]).verdict()
+    };
+    assert_eq!(ask("f"), Verdict::Allowed);
+    assert_eq!(ask(&long), Verdict::Denied);
+    machine.hide("/srv/f", Unseen::TooDeep);
+    let judgement = machine.judge(&bob(), Action::Read, "/srv/f");
+    assert_eq!(judgement.doubts, [Doubt::TooDeep("/srv/f".into())]);
+}
+
+#[test]
+fn a_program_takes_its_loader_along() {
+    let mut machine = Machine::new(LINUX);
+    machine.directory("/lib", 0o755, 0, 0);
+    machine.file("/lib/good.so", 0o755, 0, 0);
+    machine.file("/lib/closed.so", 0o644, 0, 0);
+    for name in ["good", "closed", "gone"] {
+        let path = format!("/srv/{name}");
+        machine.file(&path, 0o755, 0, 0);
+        machine.fill(&path, &with_loader(&format!("/lib/{name}.so")));
+    }
+    let ask = |path| {
+        let judgement = machine.judge(&bob(), Action::Execute, path);
+        judgement.blockers.first().map(|blocker| blocker.code)
+    };
+    assert_eq!(ask("/srv/good"), None);
+    assert_eq!(ask("/srv/closed"), Some(Code::EACCES));
+    assert_eq!(ask("/srv/gone"), Some(Code::ENOENT));
+    let judgement = machine.judge(&bob(), Action::Execute, "/srv/gone");
+    assert_eq!(blockers(&judgement), [("missing", "/lib/gone.so")]);
+    assert!(matches!(judgement.notes[..], [Note::Loader { .. }]));
+    let judgement = machine.judge(&bob(), Action::Execute, "/srv/good");
+    assert_eq!(judgement.notes, []);
+}
+
+#[test]
+fn a_file_that_no_kernel_runs_is_refused() {
+    let mut machine = Machine::new(LINUX);
+    for (name, contents) in [
+        ("empty", &b""[..]),
+        ("bare", b"#!\n"),
+        ("text", b"echo hi\n"),
+    ] {
+        let path = format!("/srv/{name}");
+        machine.file(&path, 0o755, 0, 0);
+        machine.fill(&path, contents);
+    }
+    machine.file("/srv/other", 0o755, 0, 0);
+    machine.fill("/srv/other", &for_another());
+    machine.directory("/lib", 0o755, 0, 0);
+    machine.file("/lib/ld.so", 0o755, 0, 0);
+    let ask = |machine: &Machine, name: &str| {
+        let judgement = machine.judge(&bob(), Action::Execute, &format!("/srv/{name}"));
+        let code = judgement.blockers.first().map(|blocker| blocker.code);
+        (judgement.verdict(), code)
+    };
+    let refused = (Verdict::Denied, Some(Code::ENOEXEC));
+    let unknown = (Verdict::Unknown, None);
+    assert_eq!(ask(&machine, "empty"), refused);
+    assert_eq!(ask(&machine, "bare"), refused);
+    assert_eq!(ask(&machine, "text"), unknown);
+    assert_eq!(ask(&machine, "other"), unknown);
+    machine.has_only_known_formats = true;
+    assert_eq!(ask(&machine, "text"), refused);
+    assert_eq!(ask(&machine, "other"), unknown);
+}
+
+#[test]
+fn an_interpreter_without_a_path_is_not_looked_for_in_path() {
+    let mut machine = Machine::new(LINUX);
+    machine.script("/srv/script", "python3", 0o755);
+    let ask = |machine: &Machine| machine.judge(&bob(), Action::Execute, "/srv/script");
+    let doubt = Doubt::RelativeProgram {
+        file: "/srv/script".into(),
+        program: "python3".into(),
+    };
+    assert_eq!(ask(&machine).doubts, std::slice::from_ref(&doubt));
+    machine.standing = Some("/srv".into());
+    let judgement = ask(&machine);
+    assert_eq!(blockers(&judgement), [("missing", "/srv/python3")]);
+    machine.file("/srv/python3", 0o755, 0, 0);
+    assert_eq!(ask(&machine).doubts, [doubt]);
+}
+
+#[test]
+fn a_place_that_systemd_hides_is_named() {
+    let mut machine = Machine::new(LINUX);
+    machine.directory("/home", 0, 0, 0);
+    machine.mount("/home", |mount| {
+        mount.source = "/systemd/inaccessible/dir".into();
+    });
+    for (subject, code) in [(bob(), Code::EACCES), (root(), Code::ENOENT)] {
+        let judgement = machine.judge(&subject, Action::Read, "/home/ann/f");
+        assert_eq!(blockers(&judgement)[0], ("hidden-by-systemd", "/home"));
+        assert_eq!(judgement.blockers[0].code, code);
+    }
+    let judgement = machine.judge(&root(), Action::Create, "/home/new");
+    assert_eq!(judgement.verdict(), Verdict::Allowed);
+}
+
+#[test]
+fn a_process_with_its_own_temporary_directory_is_told_about() {
+    let mut machine = Machine::new(LINUX);
+    machine.directory("/tmp", 0o1777, 0, 0);
+    let notes = |machine: &Machine| machine.judge(&bob(), Action::Read, "/tmp").notes;
+    machine.mount("/tmp", |mount| {
+        mount.source = "/tmp/systemd-private-1-app.service-2/tmp".into();
+    });
+    assert_eq!(notes(&machine), []);
+    machine.root = Some("/proc/812/root".into());
+    let expected = |by_systemd| Note::OwnTemporary {
+        point: "/tmp".into(),
+        by_systemd,
+    };
+    assert_eq!(notes(&machine), [expected(true)]);
+    machine.mount("/tmp", |_| {});
+    assert_eq!(notes(&machine), [expected(false)]);
+}
+
+#[test]
+fn writing_to_a_file_that_is_missing_leads_to_another_question() {
+    let machine = Machine::new(LINUX);
+    let notes = |action, path| machine.judge(&root(), action, path).notes;
+    let expected = [Note::AskCreate("/srv/new".into())];
+    assert_eq!(notes(Action::Write, "/srv/new"), expected);
+    assert_eq!(notes(Action::Read, "/srv/new"), []);
+    assert_eq!(notes(Action::Write, "/gone/new"), []);
+}
+
+#[test]
+fn a_file_in_use_as_swap_stays_as_it_is() {
+    let mut machine = Machine::new(LINUX);
+    machine.file("/srv/swap", 0o600, 0, 0);
+    let ask = |machine: &Machine, action| {
+        let judgement = machine.judge(&root(), action, "/srv/swap");
+        judgement.blockers.first().map(|blocker| blocker.code)
+    };
+    assert_eq!(ask(&machine, Action::Delete), None);
+    machine.swap = Some("/srv/swap".into());
+    assert_eq!(ask(&machine, Action::Delete), Some(Code::EPERM));
+    assert_eq!(ask(&machine, Action::Write), Some(Code::ETXTBSY));
+    assert_eq!(ask(&machine, Action::Read), None);
+}
+
+#[test]
+fn a_file_with_verity_is_never_written_again() {
+    let mut machine = Machine::new(LINUX);
+    machine.file("/srv/f", 0o666, 0, 0).flags.sealed = true;
+    let ask = |action| {
+        let judgement = machine.judge(&root(), action, "/srv/f");
+        judgement.blockers.first().map(|blocker| blocker.code)
+    };
+    assert_eq!(ask(Action::Write), Some(Code::EPERM));
+    assert_eq!(ask(Action::Read), None);
+    assert_eq!(ask(Action::Delete), None);
 }

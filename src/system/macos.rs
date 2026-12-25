@@ -12,9 +12,9 @@ use super::{Failure, Surroundings, access_for, unseen};
 use crate::account;
 use crate::acl::{AccessList, parse_extended};
 use crate::judge::{Platform, Unseen, World};
-use crate::node::{Enforcement, Flags, Kind, Mount, Node};
-use crate::rule::{Doubt, Use};
-use crate::subject::{Capabilities, Origin, Subject};
+use crate::node::{Enforcement, Flags, ITSELF, Kind, Mount, Node};
+use crate::rule::{Code, Doubt, Use};
+use crate::subject::{Capabilities, Origin, Reach, Subject};
 
 mod flag {
     //! From `sys/stat.h` and `sys/mount.h`.
@@ -121,8 +121,9 @@ fn subject(uid: u32, mut groups: Vec<u32>, origin: Origin) -> Subject {
         groups,
         capabilities: Capabilities::NONE,
         capabilities_after_execution: Capabilities::NONE,
-        is_in_other_namespace: false,
+        reach: Reach::Everybody,
         origin,
+        unit: None,
     }
 }
 
@@ -132,7 +133,7 @@ impl World for System {
     }
 
     fn look(&self, path: &Path) -> Result<Node, Unseen> {
-        let found = rustix::fs::lstat(path).map_err(unseen)?;
+        let found = rustix::fs::lstat(path).map_err(|error| unseen(path, error))?;
         let mode = u32::from(found.st_mode);
         let kind = super::kind(FileType::from_raw_mode(found.st_mode));
         let has = |flag| found.st_flags & flag != 0;
@@ -168,9 +169,15 @@ impl World for System {
                     "nouappnd,nosappnd",
                 ),
                 restricted: has(flag::SF_RESTRICTED),
+                sealed: false,
             },
-            mount: Rc::new(mount(&rustix::fs::statfs(holder).map_err(unseen)?)),
-            may_be_unmapped: false,
+            mount: Rc::new(mount(
+                &rustix::fs::statfs(holder).map_err(|error| unseen(path, error))?,
+            )),
+            uid_means: ITSELF,
+            gid_means: ITSELF,
+            device: None,
+            is_frozen: false,
         })
     }
 
@@ -189,16 +196,24 @@ impl World for System {
         super::is_empty(directory)
     }
 
-    fn beginning(&self, file: &Path) -> Result<Vec<u8>, Unseen> {
-        super::beginning(file)
+    fn read(&self, file: &Path, from: u64, length: usize) -> Result<Vec<u8>, Unseen> {
+        super::read(file, from, length)
     }
 
-    fn kernel_allows(&self, path: &Path, purpose: Use) -> Option<bool> {
+    fn ask_kernel(&self, subject: &Subject, path: &Path, purpose: Use) -> Option<Result<(), Code>> {
         // Asked about a directory, it answers for every way to change it at once.
-        if matches!(purpose, Use::AddFile | Use::AddDirectory | Use::Remove) {
+        let is_about_a_directory =
+            matches!(purpose, Use::AddFile | Use::AddDirectory | Use::Remove);
+        if is_about_a_directory || subject.origin != Origin::Caller {
             return None;
         }
-        super::kernel_allows(path, access_for(purpose))
+        super::ask_kernel(rustix::fs::CWD, path, access_for(purpose))
+    }
+
+    fn standing(&self, subject: &Subject) -> Option<PathBuf> {
+        (subject.origin == Origin::Caller)
+            .then(|| std::env::current_dir().ok())
+            .flatten()
     }
 }
 
@@ -235,11 +250,14 @@ fn mount(found: &StatFs) -> Mount {
     let has = |flag| found.f_flags & flag != 0;
     Mount {
         point: PathBuf::from(OsString::from_vec(text(&found.f_mntonname))),
+        source: PathBuf::from("/"),
         is_read_only: has(flag::MNT_RDONLY),
         is_read_only_everywhere: false,
         no_exec: has(flag::MNT_NOEXEC),
         no_devices: has(flag::MNT_NODEV),
         no_setuid: has(flag::MNT_NOSUID),
+        follows_no_links: false,
+        maps_ids: false,
         ignores_owners: has(flag::MNT_IGNORE_OWNERSHIP),
         fuse: None,
         enforcement: match kind.as_str() {

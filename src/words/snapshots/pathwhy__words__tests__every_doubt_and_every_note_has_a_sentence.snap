@@ -7,6 +7,13 @@ security-module: SELinux is enforcing a policy of its own
 file-system: /srv/m is of type nfs4, and its server decides
 file-system: /srv/m is of type proc, and it has rules of its own
 user-namespace: whether the capabilities of process 812 (root) count for /srv/f depends on a user namespace
+unknown-owner: the owner or the group of /srv/f may have no number here
+mapped-mount: /srv/m is mounted with other owners than it stores, and needs a number for process 812 (root)
+unknown-mount: nothing says how the file system that holds /srv/f is mounted
+device: /srv/f is a device, which a control group can refuse
+too-deep: the full path to f is too long to look at
+relative-interpreter: /srv/f names python3 without a path, and it is looked for where the process stands, not in PATH
+format: /srv/f is neither a program for this processor nor a script with #!. A shell runs it itself, and the kernel only when it was told how
 hidden: you may not look at /srv/f. Try again as root
 failed: cannot look at /srv/f: Input/output error
 maybe-script: you may not read /srv/f, and if it is a script, its interpreter has a say
@@ -18,5 +25,9 @@ integrity-protection: /srv/f is under the system integrity protection of macOS
 sandbox: a process on macOS can have a sandbox
 /srv/f is a script, which /bin/sh has to read
 fs.protected_regular refuses to open /srv/f with O_CREAT, as > in a shell does
+/srv/f is a program that the kernel starts through /lib/ld.so
+whether it can be made is the question: pathwhy create '/srv/a b'
+the process has a /tmp of its own, which PrivateTmp in its unit gives it
+the process has a /tmp of its own
 the kernel was asked, and allows what could not be judged
 a program with an AppArmor profile can be refused more

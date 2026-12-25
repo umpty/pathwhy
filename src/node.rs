@@ -65,6 +65,8 @@ pub struct Flags {
     pub append_only: Option<&'static str>,
     /// Protected by the system integrity protection of macOS.
     pub restricted: bool,
+    /// Has fs-verity on Linux, and can never be written again.
+    pub sealed: bool,
 }
 
 /// Who decides about access to the files of a file system.
@@ -76,6 +78,19 @@ pub enum Enforcement {
     Server,
     /// A program or a part of the kernel with rules of its own.
     Own,
+    /// Nobody knows: the table of mounts does not name what holds the file.
+    Unknown,
+}
+
+/// What the number of an owner or a group can stand for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Meaning {
+    /// Exactly that user or group.
+    Itself,
+    /// One that has no number in the user namespace of the caller.
+    Foreign,
+    /// One that a mount with mapped ids has no number for. Nobody writes to that.
+    Unmapped,
 }
 
 /// A file system that is mounted by a program of a user.
@@ -93,6 +108,8 @@ pub struct Fuse {
 )]
 pub struct Mount {
     pub point: PathBuf,
+    /// The directory of the file system that is mounted here.
+    pub source: PathBuf,
     /// The type of the file system, such as `ext4`.
     pub kind: String,
     /// This mount is read only.
@@ -102,22 +119,47 @@ pub struct Mount {
     pub no_exec: bool,
     pub no_devices: bool,
     pub no_setuid: bool,
+    pub follows_no_links: bool,
+    /// It shows other owners than the file system has.
+    pub maps_ids: bool,
     /// On macOS, everybody counts as the owner.
     pub ignores_owners: bool,
     pub fuse: Option<Fuse>,
     pub enforcement: Enforcement,
 }
 
+impl Mount {
+    /// Whether it is the empty file or directory that `ProtectHome` and
+    /// `InaccessiblePaths` of a unit put in the place of another.
+    pub fn is_put_by_systemd(&self) -> bool {
+        self.source
+            .parent()
+            .is_some_and(|parent| parent.ends_with("systemd/inaccessible"))
+    }
+
+    /// Stands for a mount that no table names.
+    pub fn unknown() -> Self {
+        Self {
+            enforcement: Enforcement::Unknown,
+            kind: "unknown".to_owned(),
+            ..Self::default()
+        }
+    }
+}
+
 impl Default for Mount {
     fn default() -> Self {
         Self {
             point: PathBuf::from("/"),
+            source: PathBuf::from("/"),
             kind: "ext4".to_owned(),
             is_read_only: false,
             is_read_only_everywhere: false,
             no_exec: false,
             no_devices: false,
             no_setuid: false,
+            follows_no_links: false,
+            maps_ids: false,
             ignores_owners: false,
             fuse: None,
             enforcement: Enforcement::Kernel,
@@ -135,12 +177,29 @@ pub struct Node {
     pub list: AccessList,
     pub flags: Flags,
     pub mount: Rc<Mount>,
-    /// Whether the owner or the group may be one that the user namespace has no
-    /// number for.
-    pub may_be_unmapped: bool,
+    /// Everything that the two numbers can stand for.
+    pub uid_means: &'static [Meaning],
+    pub gid_means: &'static [Meaning],
+    /// Major and minor number of a device.
+    pub device: Option<(u32, u32)>,
+    /// The file system refuses every change here, although its mount does not. A
+    /// snapshot of btrfs is such a place.
+    pub is_frozen: bool,
 }
 
+/// The number stands for itself.
+pub const ITSELF: &[Meaning] = &[Meaning::Itself];
+
 impl Node {
+    /// Whether this is the owner. Nothing when the number can stand for another.
+    pub fn is_owned_by(&self, uid: u32) -> Option<bool> {
+        if self.uid != uid || !self.uid_means.contains(&Meaning::Itself) {
+            Some(false)
+        } else {
+            (self.uid_means == ITSELF).then_some(true)
+        }
+    }
+
     pub const fn owner_has(&self) -> Perm {
         Perm::from_bits(self.mode >> 6)
     }
@@ -214,7 +273,10 @@ mod tests {
             list: AccessList::None,
             flags: Flags::default(),
             mount: Rc::new(Mount::default()),
-            may_be_unmapped: false,
+            uid_means: ITSELF,
+            gid_means: ITSELF,
+            device: None,
+            is_frozen: false,
         }
     }
 

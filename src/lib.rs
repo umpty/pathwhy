@@ -18,13 +18,13 @@ pub mod fix;
 pub mod judge;
 pub mod node;
 pub mod perm;
+mod program;
 mod quote;
 mod report;
 pub mod rule;
 pub mod rules;
 #[cfg(test)]
 mod sample;
-pub mod script;
 pub mod subject;
 pub mod system;
 mod words;

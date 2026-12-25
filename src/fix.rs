@@ -96,8 +96,21 @@ pub enum Advice {
     /// Owner and mode come from the options of the mount.
     MountOptions(Rc<Mount>),
     NeverWritten(Rc<Mount>),
+    /// It is in a snapshot, which stays as it is.
+    Snapshot(PathBuf),
+    /// The unit of the process hides it with one of its settings.
+    UnitSetting(Rc<Mount>),
+    /// The unit of the process keeps it from writing there.
+    LetUnitWrite {
+        path: PathBuf,
+        unit: String,
+    },
     /// Only who starts the process can mount this for writing.
     MountForProcess(Rc<Mount>),
+    /// It is used for swap until somebody ends that.
+    EndSwap(PathBuf),
+    /// Only a new file with other contents can take its place.
+    Replace(PathBuf),
     /// The same file has to be opened through another mount, that is not read only.
     OpenElsewhere {
         path: PathBuf,
@@ -126,7 +139,10 @@ impl Advice {
     const fn is_whole(&self) -> bool {
         !matches!(
             self,
-            Self::AvoidLink(_) | Self::MountForProcess(_) | Self::OpenElsewhere { .. }
+            Self::AvoidLink(_)
+                | Self::LetUnitWrite { .. }
+                | Self::MountForProcess(_)
+                | Self::OpenElsewhere { .. }
         )
     }
 }
@@ -152,6 +168,10 @@ pub fn remedies(
                     continue;
                 }
                 seen.push(path);
+                if node.is_frozen {
+                    changes.push(Remedy::Advice(Advice::Snapshot(path.clone())));
+                    continue;
+                }
                 let opened = open(path, node, subject, platform, judgement);
                 let is_read_only = node.mount.is_read_only || node.mount.is_read_only_everywhere;
                 if is_elsewhere && is_read_only {
@@ -184,15 +204,26 @@ pub fn remedies(
             Rule::Immutable { cleared_by } | Rule::AppendOnly { cleared_by } => {
                 changes.insert(0, clear(path, cleared_by, platform, false));
             }
-            Rule::ReadOnly(mount) => mounts.push(if is_elsewhere {
-                Remedy::Advice(Advice::MountForProcess(Rc::clone(mount)))
-            } else {
-                remount(mount, platform, false)
+            Rule::ReadOnly(mount) => mounts.push(match &subject.unit {
+                Some(unit) if is_elsewhere && !mount.is_read_only_everywhere => {
+                    Remedy::Advice(Advice::LetUnitWrite {
+                        path: path.clone(),
+                        unit: unit.clone(),
+                    })
+                }
+                _ if is_elsewhere => Remedy::Advice(Advice::MountForProcess(Rc::clone(mount))),
+                _ => remount(mount, platform, false),
             }),
+            Rule::Swap => changes.push(Remedy::Advice(Advice::EndSwap(path.clone()))),
+            Rule::Sealed => changes.push(Remedy::Advice(Advice::Replace(path.clone()))),
             Rule::NoExec(mount) => {
                 changes.push(Remedy::Advice(Advice::ExecuteElsewhere(Rc::clone(mount))));
             }
-            Rule::ProtectedLink { .. } => {
+            Rule::Frozen => changes.push(Remedy::Advice(Advice::Snapshot(path.clone()))),
+            Rule::HiddenBySystemd(mount) => {
+                changes.push(Remedy::Advice(Advice::UnitSetting(Rc::clone(mount))));
+            }
+            Rule::ProtectedLink { .. } | Rule::NoLinks(_) => {
                 changes.push(Remedy::Advice(Advice::AvoidLink(path.clone())));
             }
             Rule::Private { mount, .. } => {
@@ -350,7 +381,7 @@ fn open_on_linux(
             add: missing & !has,
         })
     };
-    if node.uid == subject.uid {
+    if node.is_owned_by(subject.uid) == Some(true) {
         return mode(Holder::Owner, node.owner_has());
     }
     let entries = match &node.list {

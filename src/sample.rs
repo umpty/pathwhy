@@ -6,11 +6,12 @@ use std::rc::Rc;
 
 use crate::acl::AccessList;
 use crate::fix::{Change, Holder, Remedy, remedies};
-use crate::judge::{Action, Judgement, Platform, Unseen, World, judge};
-use crate::node::{Flags, Kind, Mount, Node};
+use crate::judge::{Action, Judgement, Platform, Question, Unseen, World, judge};
+use crate::node::{Flags, ITSELF, Kind, Mount, Node};
 use crate::perm::Perm;
-use crate::rule::Use;
-use crate::subject::{Capabilities, Origin, Subject};
+use crate::program::tests as program;
+use crate::rule::{Code, Use};
+use crate::subject::{Capabilities, Origin, Reach, Subject};
 use crate::words::Names;
 
 pub(crate) const LINUX: Platform = Platform::Linux {
@@ -28,9 +29,14 @@ pub(crate) struct Machine {
     pub(crate) platform: Platform,
     nodes: BTreeMap<PathBuf, Node>,
     targets: BTreeMap<PathBuf, PathBuf>,
-    beginnings: BTreeMap<PathBuf, Vec<u8>>,
+    contents: BTreeMap<PathBuf, Vec<u8>>,
     unseen: BTreeMap<PathBuf, Unseen>,
-    pub(crate) kernel: Option<bool>,
+    /// What the kernel answers to every question.
+    pub(crate) kernel: Option<Result<(), Code>>,
+    pub(crate) standing: Option<PathBuf>,
+    pub(crate) has_only_known_formats: bool,
+    /// The file that the kernel swaps to.
+    pub(crate) swap: Option<PathBuf>,
     pub(crate) root: Option<PathBuf>,
 }
 
@@ -43,7 +49,10 @@ pub(crate) fn node(kind: Kind, mode: u32, uid: u32, gid: u32) -> Node {
         list: AccessList::None,
         flags: Flags::default(),
         mount: Rc::default(),
-        may_be_unmapped: false,
+        uid_means: ITSELF,
+        gid_means: ITSELF,
+        device: None,
+        is_frozen: false,
     }
 }
 
@@ -54,8 +63,9 @@ pub(crate) fn user(uid: u32, groups: &[u32]) -> Subject {
         groups: groups.to_vec(),
         capabilities: Capabilities::NONE,
         capabilities_after_execution: Capabilities::NONE,
-        is_in_other_namespace: false,
+        reach: Reach::Everybody,
         origin: Origin::Account,
+        unit: None,
     }
 }
 
@@ -74,7 +84,10 @@ impl Machine {
             platform,
             nodes: BTreeMap::new(),
             targets: BTreeMap::new(),
-            beginnings: BTreeMap::new(),
+            contents: BTreeMap::new(),
+            standing: None,
+            has_only_known_formats: false,
+            swap: None,
             unseen: BTreeMap::new(),
             kernel: None,
             root: None,
@@ -94,8 +107,12 @@ impl Machine {
 
     pub(crate) fn script(&mut self, path: &str, program: &str, mode: u32) {
         self.file(path, mode, 0, 0);
-        let line = format!("#!{program}\n").into_bytes();
-        self.beginnings.insert(path.into(), line);
+        self.fill(path, format!("#!{program}\n").as_bytes());
+    }
+
+    /// Gives a file contents. Without any it is a program that needs no loader.
+    pub(crate) fn fill(&mut self, path: &str, contents: &[u8]) {
+        self.contents.insert(path.into(), contents.to_vec());
     }
 
     pub(crate) fn link(&mut self, path: &str, target: &str, uid: u32) -> &mut Node {
@@ -127,7 +144,12 @@ impl Machine {
     }
 
     pub(crate) fn judge(&self, subject: &Subject, action: Action, path: &str) -> Judgement {
-        judge(self, subject, action, Path::new(path), &[])
+        let question = Question {
+            action,
+            path: Path::new(path),
+            given: Path::new(path),
+        };
+        judge(self, subject, question, &[])
     }
 
     pub(crate) fn remedies(&self, subject: &Subject, action: Action, path: &str) -> Vec<Remedy> {
@@ -202,12 +224,31 @@ impl World for Machine {
         Ok(!inside.any(|path| path.parent() == Some(directory)))
     }
 
-    fn beginning(&self, file: &Path) -> Result<Vec<u8>, Unseen> {
-        Ok(self.beginnings.get(file).cloned().unwrap_or_default())
+    fn read(&self, file: &Path, from: u64, length: usize) -> Result<Vec<u8>, Unseen> {
+        let contents = match (self.contents.get(file), self.platform) {
+            (Some(contents), _) => contents.clone(),
+            (None, Platform::Linux { .. }) => program::without_loader(),
+            (None, Platform::MacOs) => b"\xcf\xfa\xed\xfe".to_vec(),
+        };
+        let from = usize::try_from(from).map_or(contents.len(), |from| from.min(contents.len()));
+        let to = from.saturating_add(length).min(contents.len());
+        Ok(contents[from..to].to_vec())
     }
 
-    fn kernel_allows(&self, _: &Path, _: Use) -> Option<bool> {
+    fn ask_kernel(&self, _: &Subject, _: &Path, _: Use) -> Option<Result<(), Code>> {
         self.kernel
+    }
+
+    fn standing(&self, _: &Subject) -> Option<PathBuf> {
+        self.standing.clone()
+    }
+
+    fn is_swap(&self, path: &Path) -> bool {
+        self.swap.as_deref() == Some(path)
+    }
+
+    fn has_only_known_formats(&self) -> bool {
+        self.has_only_known_formats
     }
 
     fn root(&self) -> Option<&Path> {

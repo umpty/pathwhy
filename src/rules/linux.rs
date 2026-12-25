@@ -4,25 +4,86 @@
 use std::path::Path;
 
 use crate::acl::{AccessList, PosixEntry, Tag};
-use crate::node::Node;
+use crate::node::{Meaning, Node};
 use crate::perm::Perm;
 use crate::rule::{Answer, Basis, Class, Doubt, Rule, Use};
-use crate::subject::{Capability, Subject};
+use crate::subject::{Capability, Reach, Subject};
 
 /// Decides whether the subject may use the file at `path`.
+///
+/// Where a number can stand for several users, every one of them has to lead to
+/// the same answer.
 pub(crate) fn check(path: &Path, node: &Node, subject: &Subject, purpose: Use) -> Answer {
+    let mut answers = meanings(node).map(|owners| judge(path, node, owners, subject, purpose));
+    let first = answers.next().expect("every number has a meaning");
+    let is_allowed = |answer: &Answer| match answer {
+        Answer::Allowed(_) => Some(true),
+        Answer::Denied(_) => Some(false),
+        Answer::Unsure(_) => None,
+    };
+    if answers.all(|other| is_allowed(&other) == is_allowed(&first)) {
+        first
+    } else {
+        Answer::Unsure(Doubt::Owner(path.to_owned()))
+    }
+}
+
+/// What the numbers of the owner and the group stand for.
+#[derive(Clone, Copy)]
+struct Owners {
+    user: Meaning,
+    group: Meaning,
+}
+
+fn meanings(node: &Node) -> impl Iterator<Item = Owners> {
+    node.uid_means.iter().flat_map(|user| {
+        node.gid_means.iter().map(|group| Owners {
+            user: *user,
+            group: *group,
+        })
+    })
+}
+
+impl Owners {
+    const ITSELF: Self = Self {
+        user: Meaning::Itself,
+        group: Meaning::Itself,
+    };
+
+    fn is_owner(self, node: &Node, subject: &Subject) -> bool {
+        self.user == Meaning::Itself && node.uid == subject.uid
+    }
+
+    fn is_in_group(self, node: &Node, subject: &Subject) -> bool {
+        self.group == Meaning::Itself && subject.is_in(node.gid)
+    }
+
+    fn are_both(self, meaning: Meaning) -> bool {
+        self.user == meaning && self.group == meaning
+    }
+
+    /// `HAS_UNMAPPED_ID` in `fs.h`.
+    fn stop_writing(self) -> bool {
+        self.user == Meaning::Unmapped || self.group == Meaning::Unmapped
+    }
+}
+
+fn judge(path: &Path, node: &Node, owners: Owners, subject: &Subject, purpose: Use) -> Answer {
     let wanted = purpose.perm();
     if let AccessList::Unreadable = node.list
-        && node.uid != subject.uid
+        && !owners.is_owner(node, subject)
     {
         return Answer::Unsure(Doubt::AccessList(path.to_owned()));
     }
-    let (is_allowed, basis) = by_class(node, subject, wanted);
+    let (is_allowed, basis) = by_class(node, owners, subject, wanted);
+    if purpose.changes() && owners.stop_writing() {
+        return Answer::Denied(Rule::Permission { purpose, basis });
+    }
     if is_allowed {
         return Answer::Allowed(basis);
     }
     for capability in overriding(node, wanted) {
-        match counts(*capability, node, subject) {
+        match counts_for(*capability, node, owners, subject) {
             Some(true) => return Answer::Allowed(Basis::Capability(*capability)),
             Some(false) => {}
             None => return Answer::Unsure(Doubt::UserNamespace(path.to_owned())),
@@ -30,7 +91,7 @@ pub(crate) fn check(path: &Path, node: &Node, subject: &Subject, purpose: Use) -
     }
     let is_stopped_by_bits = !node.is_directory()
         && wanted.contains(Perm::X)
-        && counts(Capability::DacOverride, node, subject) == Some(true);
+        && counts_for(Capability::DacOverride, node, owners, subject) == Some(true);
     Answer::Denied(if is_stopped_by_bits {
         Rule::NoExecuteBit
     } else {
@@ -40,24 +101,43 @@ pub(crate) fn check(path: &Path, node: &Node, subject: &Subject, purpose: Use) -
 
 /// The bits that the subject has without any capability, each asked alone.
 pub(crate) fn rights(node: &Node, subject: &Subject) -> Perm {
+    let owners = meanings(node).next().unwrap_or(Owners::ITSELF);
     let mut rights = Perm::NONE;
     for bit in Perm::EACH {
-        if by_class(node, subject, bit).0 {
+        if by_class(node, owners, subject, bit).0 {
             rights |= bit;
         }
     }
     rights
 }
 
-/// Whether a capability of the subject counts for this file. Nothing when that
-/// depends on a user namespace that cannot be seen from here.
+/// Whether a capability of the subject counts for this file, which takes numbers
+/// for both owners. Nothing when that depends on what cannot be seen from here.
 pub(crate) fn counts(capability: Capability, node: &Node, subject: &Subject) -> Option<bool> {
-    if !subject.capabilities.has(capability) {
-        Some(false)
-    } else if subject.is_in_other_namespace || node.may_be_unmapped {
-        None
+    let mut answers = meanings(node).map(|owners| counts_for(capability, node, owners, subject));
+    let first = answers.next()?;
+    if answers.all(|other| other == first) {
+        first
     } else {
-        Some(true)
+        None
+    }
+}
+
+fn counts_for(
+    capability: Capability,
+    node: &Node,
+    owners: Owners,
+    subject: &Subject,
+) -> Option<bool> {
+    if !subject.capabilities.has(capability) || !owners.are_both(Meaning::Itself) {
+        return Some(false);
+    }
+    match &subject.reach {
+        Reach::Everybody => Some(true),
+        Reach::Among { users, groups } => {
+            Some(users.contains(node.uid) && groups.contains(node.gid))
+        }
+        Reach::Unknown => None,
     }
 }
 
@@ -79,9 +159,9 @@ fn overriding(node: &Node, wanted: Perm) -> &'static [Capability] {
     }
 }
 
-fn by_class(node: &Node, subject: &Subject, wanted: Perm) -> (bool, Basis) {
+fn by_class(node: &Node, owners: Owners, subject: &Subject, wanted: Perm) -> (bool, Basis) {
     let mode = |class, has: Perm| (has.contains(wanted), Basis::Mode { class, has });
-    if node.uid == subject.uid {
+    if owners.is_owner(node, subject) {
         return mode(Class::Owner, node.owner_has());
     }
     // The kernel looks at the list only when the group bits of the mode, which
@@ -89,11 +169,11 @@ fn by_class(node: &Node, subject: &Subject, wanted: Perm) -> (bool, Basis) {
     // somebody with an entry can have what others have.
     if let AccessList::Posix(entries) = &node.list
         && !node.group_has().is_empty()
-        && let Some(answer) = by_list(entries, node, subject, wanted)
+        && let Some(answer) = by_list(entries, node, owners, subject, wanted)
     {
         return answer;
     }
-    if subject.is_in(node.gid) {
+    if owners.is_in_group(node, subject) {
         mode(Class::Group, node.group_has())
     } else {
         mode(Class::Others, node.others_have())
@@ -104,6 +184,7 @@ fn by_class(node: &Node, subject: &Subject, wanted: Perm) -> (bool, Basis) {
 fn by_list(
     entries: &[PosixEntry],
     node: &Node,
+    owners: Owners,
     subject: &Subject,
     wanted: Perm,
 ) -> Option<(bool, Basis)> {
@@ -129,7 +210,7 @@ fn by_list(
     let groups: Vec<&PosixEntry> = entries
         .iter()
         .filter(|entry| match entry.tag {
-            Tag::OwningGroup => subject.is_in(node.gid),
+            Tag::OwningGroup => owners.is_in_group(node, subject),
             Tag::Group(gid) => subject.is_in(gid),
             _ => false,
         })
@@ -157,7 +238,7 @@ pub(crate) mod tests {
     use super::*;
     use crate::node::Kind;
     use crate::sample::{ANN, BOB, DEV, OPS, RW, node, root, user};
-    use crate::subject::Capabilities;
+    use crate::subject::{Capabilities, IdMap};
 
     /// What `setfacl -m` does: it sets the entries, and the mask to everything that
     /// the entries hold unless one is given.
@@ -303,27 +384,74 @@ pub(crate) mod tests {
         assert!(allows(&directory, &root(), Use::AddFile));
     }
 
+    fn owned(mode: u32, uid: u32, gid: u32, means: &'static [Meaning]) -> Node {
+        Node {
+            uid_means: means,
+            gid_means: means,
+            ..node(Kind::File, mode, uid, gid)
+        }
+    }
+
+    const NOBODY: u32 = 65534;
+
+    /// The kernel compares the real owner, for which the same number is shown.
     #[test]
-    fn a_user_namespace_leaves_capabilities_in_doubt() {
-        let mut unmapped = node(Kind::File, 0o600, 65534, 65534);
-        unmapped.may_be_unmapped = true;
-        let expected = Answer::Unsure(Doubt::UserNamespace("/f".into()));
-        assert_eq!(
-            check(Path::new("/f"), &unmapped, &root(), Use::Read),
-            expected
-        );
-        assert!(!allows(&unmapped, &user(BOB, &[]), Use::Read));
-        let elsewhere = Subject {
-            is_in_other_namespace: true,
+    fn a_number_that_stands_for_somebody_else_is_nobody() {
+        let nobody = user(NOBODY, &[NOBODY]);
+        let foreign = |mode| owned(mode, NOBODY, NOBODY, &[Meaning::Foreign]);
+        assert!(!allows(&foreign(0o600), &nobody, Use::Read));
+        assert!(!allows(&foreign(0o060), &nobody, Use::Read));
+        assert!(allows(&foreign(0o004), &nobody, Use::Read));
+        assert!(allows(&foreign(0o006), &nobody, Use::Write));
+        assert!(!allows(&foreign(0o600), &root(), Use::Read));
+        let unmapped = |mode| owned(mode, NOBODY, NOBODY, &[Meaning::Unmapped]);
+        assert!(allows(&unmapped(0o666), &nobody, Use::Read));
+        assert!(!allows(&unmapped(0o666), &nobody, Use::Write));
+        assert!(!allows(&unmapped(0o666), &root(), Use::Write));
+    }
+
+    #[test]
+    fn a_number_with_two_meanings_is_in_doubt_where_they_differ() {
+        const EITHER: &[Meaning] = &[Meaning::Itself, Meaning::Foreign];
+        let nobody = user(NOBODY, &[NOBODY]);
+        let ask = |mode, subject: &Subject| {
+            let node = owned(mode, NOBODY, NOBODY, EITHER);
+            check(Path::new("/f"), &node, subject, Use::Read)
+        };
+        let doubt = Answer::Unsure(Doubt::Owner("/f".into()));
+        assert_eq!(ask(0o600, &nobody), doubt);
+        assert_eq!(ask(0o004, &nobody), doubt);
+        assert_eq!(ask(0o600, &root()), doubt);
+        assert!(matches!(ask(0o644, &nobody), Answer::Allowed(_)));
+        assert!(matches!(ask(0o600, &user(BOB, &[])), Answer::Denied(_)));
+        let node = owned(0o600, NOBODY, NOBODY, EITHER);
+        assert_eq!(counts(Capability::Fowner, &node, &root()), None);
+    }
+
+    #[test]
+    fn capabilities_in_another_user_namespace_count_for_its_users() {
+        let ids = |first| IdMap::new(vec![(first, 100)]);
+        let among = |users, groups| Subject {
+            reach: Reach::Among {
+                users: ids(users),
+                groups: ids(groups),
+            },
             ..root()
         };
         let closed = node(Kind::File, 0o600, ANN, DEV);
+        assert!(allows(&closed, &among(1000, 0), Use::Read));
+        assert!(!allows(&closed, &among(2000, 0), Use::Read));
+        assert!(!allows(&closed, &among(1000, 100), Use::Read));
+        let unknown = Subject {
+            reach: Reach::Unknown,
+            ..root()
+        };
         assert_eq!(
-            check(Path::new("/f"), &closed, &elsewhere, Use::Read),
-            expected
+            check(Path::new("/f"), &closed, &unknown, Use::Read),
+            Answer::Unsure(Doubt::UserNamespace("/f".into()))
         );
         let open = node(Kind::File, 0o644, ANN, DEV);
-        assert!(allows(&open, &elsewhere, Use::Read));
+        assert!(allows(&open, &unknown, Use::Read));
     }
 
     #[test]

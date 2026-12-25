@@ -12,6 +12,10 @@ impl Capabilities {
         Self(bits)
     }
 
+    pub const fn bits(self) -> u64 {
+        self.0
+    }
+
     #[must_use]
     pub const fn common(self, other: Self) -> Self {
         Self(self.0 & other.0)
@@ -40,6 +44,40 @@ impl Capability {
     }
 }
 
+/// The numbers that a user namespace has, as ranges of a first one and how many.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IdMap(Vec<(u32, u32)>);
+
+impl IdMap {
+    pub fn new(ranges: Vec<(u32, u32)>) -> Self {
+        Self(ranges)
+    }
+
+    /// Whether every user has a number, as outside of any user namespace.
+    pub fn is_full(&self) -> bool {
+        self.0 == [(0, u32::MAX)]
+    }
+
+    pub fn contains(&self, id: u32) -> bool {
+        self.0
+            .iter()
+            .any(|(first, length)| id >= *first && id - first < *length)
+    }
+}
+
+/// Whose files the capabilities of a process count for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Reach {
+    /// Those of everybody whom the caller has a number for.
+    Everybody,
+    /// Those of an owner and a group that its user namespace has numbers for too.
+    Among {
+        users: IdMap,
+        groups: IdMap,
+    },
+    Unknown,
+}
+
 /// Where the identity comes from, which decides what is known about it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Origin {
@@ -60,10 +98,12 @@ pub struct Subject {
     pub capabilities: Capabilities,
     /// What is left of them in a program that it executes.
     pub capabilities_after_execution: Capabilities,
-    /// Whether its capabilities may not count, because it lives in another user
+    /// Whose files its capabilities count for, when it lives in another user
     /// namespace than the caller.
-    pub is_in_other_namespace: bool,
+    pub reach: Reach,
     pub origin: Origin,
+    /// The service of systemd that the process belongs to.
+    pub unit: Option<String>,
 }
 
 impl Subject {
