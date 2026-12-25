@@ -23,7 +23,11 @@ impl<W: World> Walk<'_, W> {
         self.refuse_device(path, node);
         self.permit(path, node, Use::Read);
         if node.kind == Kind::Socket {
-            self.block(path, Some(node), Rule::NotOpened, Code::ENXIO);
+            let code = match self.platform {
+                Platform::Linux { .. } => Code::ENXIO,
+                Platform::MacOs => Code::EOPNOTSUPP,
+            };
+            self.block(path, Some(node), Rule::NotOpened, code);
         }
     }
 
@@ -147,6 +151,8 @@ impl<W: World> Walk<'_, W> {
             self.block(path, Some(node), Rule::TooManyScripts, code);
             return;
         }
+        // The kernel counts the links of every path on its own.
+        self.links = 0;
         let Some((found, program_node)) = self.resolve(&program, Ending::File) else {
             return;
         };

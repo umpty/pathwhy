@@ -32,8 +32,8 @@ Not one of them runs on macOS.
 
 ## What makes this one worth using
 
-1. **The answer is right.** It is compared with the kernel on hundreds of thousands of random questions, with the error as well as the verdict, and there may not be one difference.
-2. **The fix opens nothing else.** Every command gives the missing right to the one user who asked. It keeps the rights that user had, and the mask of an access list is not widened for others. The test runs the commands and checks everybody else.
+1. **The answer is right.** It is compared with the kernel on hundreds of thousands of random questions, on both systems, with the error as well as the verdict, and there may not be one difference.
+2. **The fix opens nothing else.** Every command gives the missing right to the one user who asked. It keeps the rights that user had, and the mask of an access list is not widened for others. Where the system has no such change, the output says who else gains. The test runs the commands and checks everybody else.
 3. **It asks more.** Create and delete, a running process with its capabilities and its container, several paths at once, on Linux and macOS.
 4. **It says what it does not know** and does not guess.
 
@@ -61,12 +61,15 @@ One command installs and updates it on Linux and macOS, with the umpty installer
 
 ## Budgets
 
-On the reference machine, an Apple M4 Max. `cargo bench` runs the measurements.
+`cargo bench` runs the measurements in `benches/budgets.rs`, each 200 times. Measured on the runners of GitHub, the 99th percentile:
 
-| Budget | Target | Measured by |
-|---|---|---|
-| Start, 99th percentile of 200 runs of `--version` | under 50 ms | `benches/budgets.rs` |
-| One question about a path of ten directories, 99th percentile of 200 runs | under 50 ms | `benches/budgets.rs` |
+| Budget | Target | Linux | macOS |
+|---|---|---|---|
+| Start, `--version` | under 50 ms | 1 ms | 7 ms |
+| One question about a path of ten directories | under 50 ms | 1 ms | 20 ms |
+| The same about another user | under 50 ms | 8 ms | 26 ms |
+
+Most of the time goes to `id`, which knows the groups of an account.
 
 ## Entry points
 
@@ -80,7 +83,7 @@ On the reference machine, an Apple M4 Max. `cargo bench` runs the measurements.
 | Users and groups | Asked from `id` and `getent`, or on macOS from `id`, `ps` and `dscacheutil`, with the name as one argument. A name that starts with a dash is refused |
 | A tree that others change during the run | The answer describes what was there at each step. Nothing is written, so nothing can be redirected |
 
-Out of scope: a tree that changes between the answer and the command that the user runs.
+Out of scope: a tree that changes between the answer and the command that the user runs. SELinux, Smack and network file systems were not tried on a real system: the answer for them is `unknown`, and the tests give the program what such a system would say.
 
 ## Choices
 
@@ -88,6 +91,8 @@ Out of scope: a tree that changes between the answer and the command that the us
 - **All refusals and not only the first.** Opening the first directory only to meet the next refusal is the frustration this tool is for. The first one decides, the others are what would refuse next.
 - **An access list entry and not a group.** Adding a user to a group opens every file of that group. `chmod o+r` opens the file to everybody. An entry opens one file to one user. Where the file system has no lists there is advice and no command, except for the group a user is in already.
 - **An empty mask.** Linux does not look at an access list when the group bits of the mode are all zero, and gives the users in it what everybody has. Every new entry ends that. The output says so, because those users then lose something.
+- **A denial that macOS forgets.** When somebody enters a directory whose mode lets everybody in, and no denial in its access list was met before the entry that allows it, the kernel remembers that the directory is open to all, and the denials that come later stop counting. So no entry is suggested that would make that happen. A list that has this order already is judged as it is written.
+- **Links before a slash on macOS.** There `rmdir link/` removes the directory behind the link. For a link to a link macOS 26 and 27 differ, so the answer is `unknown`.
 - **`id` and `getent` for accounts.** Accounts can come from a directory service that a static program cannot reach.
 - **Not judged is not allowed.** The exit code for `unknown` is 3, so a script does not take it for a yes.
 
@@ -97,7 +102,7 @@ Out of scope: a tree that changes between the answer and the command that the us
 
 ## Done
 
-- No difference with the kernel, in verdict and error, on 500,000 random questions on Linux, and none on macOS in every pull request.
+- No difference with the kernel, in verdict and error, on 500,000 random questions on Linux and 100,000 on macOS, and on a smaller number of them with every change.
 - Every suggested command is enough, and nobody else gains or loses by it, in the same runs.
 - Every option, exit code and JSON field is documented and tested.
 - The budgets are met.

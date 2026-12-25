@@ -39,7 +39,9 @@ pub struct Surroundings {
 pub enum Failure {
     #[error("there is no process {0}")]
     NoProcess(u32),
-    #[error("cannot look into process {pid}: {source}. Try again as root")]
+    #[error(
+        "cannot look into process {pid}: {source}. It takes root, and in a container also CAP_SYS_PTRACE"
+    )]
     Process { pid: u32, source: io::Error },
     #[error("cannot read {}: {source}", .path.display())]
     Read { path: PathBuf, source: io::Error },
