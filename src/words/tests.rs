@@ -456,6 +456,6 @@ fn the_reason_is_about_the_file_that_was_asked_about() {
         let reason = words
             .reason(&machine.judge(&subject, action, path))
             .unwrap();
-        assert!(reason.starts_with(expected), "{reason}");
+        assert!(reason.starts_with(expected), "{path}");
     }
 }
