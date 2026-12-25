@@ -79,6 +79,8 @@ fn main() -> ExitCode {
         .expect("the directory can be written");
     let base = base.path().canonicalize().expect("the directory is there");
     tree::open_to_everybody(&base);
+    // Every user has to reach the programs.
+    std::fs::copy(env!("CARGO_BIN_EXE_pathwhy"), base.join(tree::PROGRAM)).expect("there is space");
     let program = base.join("worker");
     std::fs::copy(
         std::env::current_exe().expect("this program has a path"),
@@ -136,8 +138,13 @@ enum Asker<'a> {
 }
 
 /// Asks the program about several paths at once.
-fn ask(identity: &Identity, action: &str, paths: &[PathBuf], asker: &Asker<'_>) -> Vec<Value> {
-    let program = Path::new(env!("CARGO_BIN_EXE_pathwhy"));
+fn ask(
+    program: &Path,
+    identity: &Identity,
+    action: &str,
+    paths: &[PathBuf],
+    asker: &Asker<'_>,
+) -> Vec<Value> {
     let mut command = match asker {
         Asker::Root | Asker::RootAbout(_) => Command::new(program),
         Asker::Itself => identity.command(program),
@@ -196,7 +203,7 @@ fn compare(tree: &Tree, workers: &mut [Worker], random: &mut Random, tally: &mut
                 Asker::RootAbout(_) => cfg!(target_os = "macos"),
                 Asker::Itself | Asker::Stranger(_) => true,
             };
-            let answers = ask(&worker.identity, action, &paths, &asker);
+            let answers = ask(&tree.program(), &worker.identity, action, &paths, &asker);
             for (path, answer) in paths.iter().zip(&answers) {
                 let real = tree.attempt(worker, action, path);
                 let attempt = Attempt {
@@ -300,7 +307,14 @@ fn repair(tree: &Tree, workers: &mut [Worker], random: &mut Random, tally: &mut 
         if identity.options.is_empty() {
             continue;
         }
-        let answer = ask(&identity, action, std::slice::from_ref(&path), &Asker::Root).remove(0);
+        let answer = ask(
+            &tree.program(),
+            &identity,
+            action,
+            std::slice::from_ref(&path),
+            &Asker::Root,
+        )
+        .remove(0);
         let fixes = answer["fixes"].as_array().expect("there is a list");
         let commands: Vec<Vec<&str>> = fixes
             .iter()

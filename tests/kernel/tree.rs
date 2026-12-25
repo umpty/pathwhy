@@ -11,6 +11,8 @@ use crate::random::Random;
 use crate::system;
 use crate::worker::{Task, Worker};
 
+/// The name of the program that is tested, next to the trees.
+pub(crate) const PROGRAM: &str = "pathwhy";
 const DIRECTORIES: usize = 9;
 const FILES: usize = 9;
 const LINKS: usize = 5;
@@ -131,6 +133,10 @@ impl Tree {
         for (path, _) in &self.mounts {
             system::free(path);
         }
+    }
+
+    pub(crate) fn program(&self) -> PathBuf {
+        self.root.with_file_name(PROGRAM)
     }
 
     pub(crate) fn paths(&self) -> Vec<PathBuf> {
