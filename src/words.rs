@@ -303,6 +303,11 @@ impl<N: Names> Words<'_, N> {
             Advice::RunAs { path, uids } => {
                 format!("remove {} as {}", escape(path), self.list(uids))
             }
+            Advice::NotAlone { path } => format!(
+                "none for {} alone: macOS would forget who may not enter {}",
+                self.user(self.subject.uid),
+                escape(path)
+            ),
             Advice::NoList { path } => format!(
                 "none for {who} alone: {path} takes no access list. Give it to a group of {who}",
                 who = self.user(self.subject.uid),
@@ -378,7 +383,7 @@ impl<N: Names> Words<'_, N> {
                 path,
                 uid,
                 words: rights,
-                is_first,
+                place,
                 is_link,
             } => {
                 let entry = format!("user:{} allow {}", self.names.user(*uid)?, rights.join(","));
@@ -386,11 +391,11 @@ impl<N: Names> Words<'_, N> {
                 if *is_link {
                     command.push("-h");
                 }
-                command.extend(if *is_first {
-                    &["+a#", "0"][..]
-                } else {
-                    &["+a"]
-                });
+                let number = place.map(|place| place.to_string());
+                match &number {
+                    Some(number) => command.extend(["+a#", number]),
+                    None => command.push("+a"),
+                }
                 command.push(&entry);
                 words(&command, path)
             }

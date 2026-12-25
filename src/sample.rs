@@ -153,11 +153,11 @@ impl Machine {
                 path,
                 uid,
                 words,
-                is_first,
+                place,
                 ..
             } => {
                 let node = self.at(path);
-                crate::rules::macos::tests::add_entry(node, *uid, words, *is_first);
+                crate::rules::macos::tests::add_entry(node, *uid, words, *place);
             }
             Change::Flag { path, is_back, .. } => {
                 if !is_back {

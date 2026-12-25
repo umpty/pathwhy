@@ -257,6 +257,7 @@ fn every_advice_has_a_sentence() {
                 path: path(),
                 uids: vec![ANN, 4242, 0],
             },
+            Advice::NotAlone { path: path() },
             Advice::NoList { path: path() },
             Advice::MountOptions(mount("vfat")),
             Advice::NeverWritten(mount("squashfs")),

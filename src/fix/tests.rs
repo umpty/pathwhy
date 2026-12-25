@@ -2,7 +2,7 @@ use proptest::prelude::*;
 
 use super::*;
 use crate::judge::{Action, Verdict, World};
-use crate::node::Flags;
+use crate::node::{Flags, Kind};
 use crate::sample::{ANN, BOB, DEV, LINUX, Machine, OPS, node, root, user};
 use crate::words::Words;
 
@@ -350,12 +350,42 @@ fn macos_gets_a_place_where_chmod_would_ask_for_one() {
     machine.file("/srv/d/f", 0o600, ANN, DEV).list = disordered;
     assert_eq!(
         told(&machine, &bob(), Action::Read, "/srv/d/f"),
-        ["chmod '+a#' 0 'user:bob allow read' /srv/d/f"]
+        ["chmod '+a#' 2 'user:bob allow read' /srv/d/f"]
     );
     assert_eq!(
         told(&machine, &bob(), Action::Delete, "/srv/d/link"),
         ["chmod -h +a 'user:bob allow delete' /srv/d/link"]
     );
+}
+
+/// The kernel remembers that a directory is open to everybody when somebody enters
+/// it and no denial was met before the entry that allows it.
+#[test]
+fn macos_is_not_made_to_forget_a_denial() {
+    use crate::acl::{Ace, Who};
+    let mut machine = Machine::new(Platform::MacOs);
+    let deny = |who| Ace {
+        who,
+        allows: false,
+        rights: vec![Right::Execute],
+        only_inherited: false,
+        is_inherited: false,
+    };
+    let told = |machine: &Machine| told(machine, &bob(), Action::Execute, "/srv/d");
+    let mut list = |mode, entries| {
+        machine.directory("/srv/d", mode, ANN, DEV).list = AccessList::Extended(entries);
+        told(&machine)
+    };
+    let refused = ["none for bob alone: macOS would forget who may not enter /srv/d"];
+    assert_eq!(list(0o755, vec![deny(Who::Group(OPS))]), refused);
+    let allowed = |place| {
+        [format!(
+            "chmod '+a#' {place} 'user:bob allow search' /srv/d"
+        )]
+    };
+    assert_eq!(list(0o754, vec![deny(Who::Group(OPS))]), allowed(0));
+    let entries = vec![deny(Who::User(ANN)), deny(Who::Group(OPS))];
+    assert_eq!(list(0o755, entries), allowed(1));
 }
 
 #[test]

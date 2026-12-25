@@ -1,5 +1,5 @@
 use super::*;
-use crate::node::Fuse;
+use crate::node::{Fuse, Kind};
 use crate::sample::{ANN, BOB, DEV, LINUX, Machine, OPS, blockers, node, root, user};
 use crate::subject::Capabilities;
 

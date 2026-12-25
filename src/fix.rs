@@ -6,13 +6,15 @@
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
-use crate::acl::{AccessList, PosixEntry, Right, Tag, is_canonical};
+use crate::acl::{AccessList, PosixEntry, Right, Tag};
 use crate::judge::{Judgement, Platform};
-use crate::node::{Kind, Mount, Node};
+use crate::node::{Mount, Node};
 use crate::perm::Perm;
-use crate::rule::{Basis, Class, Rule, Use};
-use crate::rules::{linux, macos};
+use crate::rule::{Basis, Rule, Use};
+use crate::rules::linux;
 use crate::subject::Subject;
+
+mod macos;
 
 /// File systems that make up the owner and mode of a file from mount options.
 const WITHOUT_MODES: [&str; 6] = ["vfat", "msdos", "exfat", "ntfs3", "iso9660", "hfs"];
@@ -54,9 +56,10 @@ pub enum Change {
         path: PathBuf,
         uid: u32,
         words: Vec<&'static str>,
-        /// Before every other entry, because one of them denies it, or because
-        /// they are in an order that `chmod +a` refuses.
-        is_first: bool,
+        /// The place in the list, when it is not the one that `chmod +a` finds: before
+        /// an entry that denies it, or at the end of a list in an order that
+        /// `chmod +a` refuses.
+        place: Option<usize>,
         is_link: bool,
     },
     /// Clears flags, or sets them again after another change.
@@ -81,6 +84,10 @@ pub enum Advice {
     RunAs {
         path: PathBuf,
         uids: Vec<u32>,
+    },
+    /// The kernel of macOS would let everybody into the directory with this user.
+    NotAlone {
+        path: PathBuf,
     },
     /// It takes no access list, or its file system has none.
     NoList {
@@ -298,7 +305,7 @@ fn open(
         .collect();
     match platform {
         Platform::Linux { .. } => vec![open_on_linux(path, node, subject, &wanted)],
-        Platform::MacOs => open_on_macos(path, node, subject, &wanted, judgement),
+        Platform::MacOs => macos::open(path, node, subject, &wanted, judgement),
     }
 }
 
@@ -310,9 +317,8 @@ fn unstick(
     subject: &Subject,
     platform: Platform,
 ) -> Remedy {
-    if let (Platform::MacOs, Some(node)) = (platform, node.filter(|node| has_list(node))) {
-        let words = vec![Right::Delete.word(false)];
-        return add_ace(path, node, subject, words, false);
+    if let (Platform::MacOs, Some(node)) = (platform, node.filter(|node| macos::has_list(node))) {
+        return macos::allow(path, node, subject, &[(Right::Delete, None)]);
     }
     let mut uids = vec![owner, directory_owner, 0];
     uids.dedup();
@@ -322,58 +328,6 @@ fn unstick(
     Remedy::Advice(Advice::RunAs {
         path: path.to_owned(),
         uids,
-    })
-}
-
-/// Allows it on the entry alone, and not for all of the directory, unless the entry
-/// takes no list.
-fn allow_removal(
-    (path, node): (&Path, &Node),
-    subject: &Subject,
-    is_denied: bool,
-    judgement: &Judgement,
-) -> Remedy {
-    match &judgement.entry {
-        Some((entry, entry_node)) if has_list(entry_node) => {
-            let words = vec![Right::Delete.word(false)];
-            add_ace(
-                entry,
-                entry_node,
-                subject,
-                words,
-                is_denied && entry == path,
-            )
-        }
-        _ => {
-            let words = vec![Right::DeleteChild.word(true)];
-            add_ace(path, node, subject, words, is_denied)
-        }
-    }
-}
-
-/// Whether macOS takes an access list for this file. It does not for devices, and
-/// for pipes and sockets not in every version.
-fn has_list(node: &Node) -> bool {
-    node.kind.is_stored() && node.list != AccessList::Unsupported
-}
-
-fn add_ace(
-    path: &Path,
-    node: &Node,
-    subject: &Subject,
-    words: Vec<&'static str>,
-    is_denied: bool,
-) -> Remedy {
-    let is_canonical = match &node.list {
-        AccessList::Extended(entries) => is_canonical(entries),
-        _ => true,
-    };
-    Remedy::Change(Change::Ace {
-        path: path.to_owned(),
-        uid: subject.uid,
-        words,
-        is_first: is_denied || !is_canonical,
-        is_link: node.kind == Kind::Link,
     })
 }
 
@@ -466,74 +420,6 @@ fn with_entry(entries: &[PosixEntry], uid: u32, perm: Perm) -> Vec<PosixEntry> {
         perm: widened,
     });
     changed
-}
-
-fn open_on_macos(
-    path: &Path,
-    node: &Node,
-    subject: &Subject,
-    wanted: &[(Use, Option<&Basis>)],
-    judgement: &Judgement,
-) -> Vec<Remedy> {
-    if !has_list(node) && !macos::is_owner(node, subject) && subject.uid != 0 {
-        let missing = wanted.iter().fold(Perm::NONE, |all, (purpose, _)| {
-            all | macos::needs(*purpose).1
-        });
-        return vec![open_without_list(path, node, subject, missing)];
-    }
-    let mut add = Perm::NONE;
-    let mut words = Vec::new();
-    let mut is_first = false;
-    let mut remedies = Vec::new();
-    for (purpose, basis) in wanted {
-        let (right, bit) = macos::needs(*purpose);
-        let is_denied = matches!(basis, Some(Basis::Ace { .. }));
-        match basis {
-            Some(Basis::Mode {
-                class: Class::Owner,
-                ..
-            }) => add |= bit,
-            Some(_) if *purpose == Use::Remove => {
-                remedies.push(allow_removal((path, node), subject, is_denied, judgement));
-            }
-            Some(_) => {
-                words.push(right.word(node.is_directory()));
-                is_first |= is_denied;
-            }
-            // One bit has to be there for anybody to execute it. That of the owner
-            // opens the least.
-            None => {
-                add |= Perm::X;
-                let is_enough = subject.uid == 0 || macos::is_owner(node, subject);
-                if !is_enough {
-                    words.push(right.word(false));
-                }
-            }
-        }
-    }
-    let mut changes = Vec::new();
-    if !add.is_empty() {
-        let lets_others = match &node.list {
-            AccessList::Extended(entries) => entries.iter().any(|ace| ace.allows),
-            _ => false,
-        };
-        let is_for_owner = macos::is_owner(node, subject) && !lets_others;
-        let wakes_list = wanted.iter().any(|(_, basis)| basis.is_none());
-        changes.push(Remedy::Change(Change::Mode {
-            path: path.to_owned(),
-            holder: if wakes_list && !is_for_owner {
-                Holder::AnyExecute
-            } else {
-                Holder::Owner
-            },
-            add,
-        }));
-    }
-    if !words.is_empty() {
-        changes.push(add_ace(path, node, subject, words, is_first));
-    }
-    changes.extend(remedies);
-    changes
 }
 
 #[cfg(test)]
