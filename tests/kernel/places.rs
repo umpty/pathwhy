@@ -264,6 +264,18 @@ const PLACES: &[Place] = &[
         ..PLAIN
     },
     Place {
+        name: "a unit with an empty home",
+        prepare: "mkdir -p /home/pathwhy; echo x > /home/pathwhy/f; chmod 644 /home/pathwhy/f",
+        needs: "test -d /run/systemd/system",
+        unit: &["ProtectHome=tmpfs", "BindPaths=$B"],
+        tells: &["which ProtectHome=tmpfs in its unit gives it"],
+        questions: &[
+            ("read", Task::Read, "/home/pathwhy/f", Answer),
+            ("read", Task::Read, "/home", Answer),
+        ],
+        ..PLAIN
+    },
+    Place {
         name: "a unit whose control group refuses devices",
         prepare: "mknod -m 666 $P/fuse c 10 229; mknod -m 666 $P/null c 1 3",
         needs: "test -d /run/systemd/system",
@@ -435,12 +447,14 @@ fn compare_place(base: &Path, program: &Path, place: &Place, directory: &Path) -
                     "allowed" => real == "done",
                     "denied" => {
                         let first = &answer["blockers"][0];
-                        let has_doubt = answer["unjudged"]
-                            .as_array()
-                            .is_some_and(|told| !told.is_empty());
-                        if first["rule"] == "unexplained" {
-                            // The kernel may know better only where a doubt was told.
-                            has_doubt && real != "done"
+                        let told = answer["unjudged"].as_array().map_or(&[][..], Vec::as_slice);
+                        // A file system with rules of its own, such as /proc, is asked
+                        // before its mount, and can refuse with another error.
+                        let may_refuse_first = first["rule"] == "read-only-mount"
+                            && told.iter().any(|doubt| doubt["what"] == "file-system");
+                        // The kernel may know better only where a doubt was told.
+                        if may_refuse_first || first["rule"] == "unexplained" {
+                            !told.is_empty() && real != "done"
                         } else {
                             first["error"] == real.as_str()
                         }
