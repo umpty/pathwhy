@@ -1,5 +1,5 @@
 KERNEL_ARGUMENTS ?= --trees 200
-CI_TREES := $(if $(filter Darwin,$(shell uname)),40,60)
+CI_TREES := $(if $(filter Darwin,$(shell uname)),500 --seed 90000,900 --seed 90000)
 
 .PHONY: kernel lint-kernel test-kernel
 
