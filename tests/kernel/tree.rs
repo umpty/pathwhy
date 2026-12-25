@@ -360,7 +360,9 @@ impl Item {
             return;
         }
         system::set_flags(path, system::Flags::default());
-        system::clear_list(path);
+        if matches!(self.kind, Kind::Directory | Kind::Program | Kind::Script(_)) {
+            system::clear_list(path);
+        }
         chown(path, Some(self.uid), Some(self.gid)).expect("root may do that");
         fs::set_permissions(path, fs::Permissions::from_mode(self.mode)).expect("root may do that");
         self.list.apply(path, self.mode);
