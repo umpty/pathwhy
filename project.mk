@@ -1,9 +1,13 @@
 KERNEL_ARGUMENTS ?= --trees 200
 CI_TREES := $(if $(filter Darwin,$(shell uname)),40,60)
 
-.PHONY: kernel test-kernel
+.PHONY: kernel lint-kernel test-kernel
 
+lint: lint-kernel
 test: test-kernel
+
+lint-kernel:
+	CARGO_BUILD_WARNINGS=deny cargo clippy --locked --test kernel
 
 test-kernel:
 	$(if $(CI),cargo --config 'target."cfg(all())".runner = "sudo"' test --locked --test kernel -- --trees $(CI_TREES),@true)

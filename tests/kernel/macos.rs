@@ -6,7 +6,7 @@ use std::process::Command;
 use crate::random::Random;
 
 /// As an interpreter it reads the script, and alone it does nothing.
-pub(crate) const PROGRAM: &str = "/bin/cat";
+pub(crate) const PROGRAM: &str = "/bin/dash";
 pub(crate) const CAN_MOUNT: bool = false;
 
 /// `root`, `daemon`, `_lp` and `_www`, which every macOS has.
@@ -62,9 +62,8 @@ impl List {
         Self((0..=random.below(3)).map(|_| entry(random)).collect())
     }
 
-    pub(crate) fn is_set(&self) -> bool {
-        false
-    }
+    /// Whether the group bits of the mode are its mask, which is so on Linux only.
+    pub(crate) const HAS_MASK: bool = false;
 
     /// In this order, which is not always the one that `chmod +a` would give.
     pub(crate) fn apply(&self, path: &Path, _: u32) {
@@ -91,7 +90,7 @@ pub(crate) fn set_flags(path: &Path, flags: Flags) {
     run("chflags", &["-h", flags.0.unwrap_or("0")], path);
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub(crate) struct Options;
 
 impl Options {
@@ -100,9 +99,25 @@ impl Options {
     }
 }
 
+pub(crate) fn make_pipe(path: &Path) {
+    run("mkfifo", &[], path);
+}
+
+/// Another name for `/dev/null`.
+pub(crate) fn make_null(path: &Path) {
+    let status = Command::new("mknod")
+        .arg(path)
+        .args(["c", "3", "2"])
+        .status()
+        .expect("every macOS has it");
+    assert!(status.success(), "mknod {}", path.display());
+}
+
 pub(crate) fn mount(_: &Path) {}
 
 pub(crate) fn restrict(_: &Path, _: &Options) {}
+
+pub(crate) fn free(_: &Path) {}
 
 pub(crate) fn unmount(_: &Path) {}
 

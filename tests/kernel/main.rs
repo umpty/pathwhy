@@ -224,7 +224,7 @@ fn repair(tree: &Tree, workers: &mut [Worker], random: &mut Random, tally: &mut 
         if identity.options.is_empty() {
             continue;
         }
-        let answer = ask(&identity, action, &[path.clone()], None).remove(0);
+        let answer = ask(&identity, action, std::slice::from_ref(&path), None).remove(0);
         let fixes = answer["fixes"].as_array().expect("there is a list");
         let commands: Vec<Vec<&str>> = fixes
             .iter()

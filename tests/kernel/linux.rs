@@ -3,13 +3,13 @@
 use std::fs::File;
 use std::path::Path;
 
-use rustix::fs::{IFlags, XattrFlags};
+use rustix::fs::{CWD, FileType, IFlags, Mode, XattrFlags};
 use rustix::mount::{MountFlags, MountPropagationFlags, UnmountFlags};
 
 use crate::random::Random;
 
 /// As an interpreter it reads the script, and alone it does nothing.
-pub(crate) const PROGRAM: &str = "/bin/cat";
+pub(crate) const PROGRAM: &str = "/bin/dash";
 pub(crate) const CAN_MOUNT: bool = true;
 
 const ACCESS_LIST: &str = "system.posix_acl_access";
@@ -33,9 +33,13 @@ pub(crate) struct List {
 impl List {
     pub(crate) fn random(random: &mut Random, _: bool) -> Self {
         let mut some = |ids: Vec<u32>| {
-            ids.into_iter()
-                .filter_map(|id| random.one_in(3).then(|| (id, random.perm())))
-                .collect()
+            let mut entries = Vec::new();
+            for id in ids {
+                if random.one_in(3) {
+                    entries.push((id, random.perm()));
+                }
+            }
+            entries
         };
         let (users, groups) = (some(users()), some(groups()));
         Self {
@@ -45,16 +49,19 @@ impl List {
         }
     }
 
-    pub(crate) fn is_set(&self) -> bool {
+    /// Whether the group bits of the mode are its mask.
+    pub(crate) const HAS_MASK: bool = true;
+
+    fn is_set(&self) -> bool {
         !(self.users.is_empty() && self.groups.is_empty())
     }
 
     /// Writes the attribute, with the group bits of the mode as the mask.
     pub(crate) fn apply(&self, path: &Path, mode: u32) {
+        const NOBODY: u32 = u32::MAX;
         if !self.is_set() {
             return;
         }
-        const NOBODY: u32 = u32::MAX;
         let mut entries = vec![(0x01_u16, mode >> 6 & 7, NOBODY)];
         entries.extend(self.users.iter().map(|(id, perm)| (0x02, *perm, *id)));
         entries.push((0x04, self.owning_group, NOBODY));
@@ -102,25 +109,29 @@ pub(crate) fn set_flags(path: &Path, flags: Flags) {
     }
 }
 
-#[derive(Debug, Clone, Default)]
-pub(crate) struct Options(MountOptions);
-
-#[derive(Debug, Clone, Copy, Default)]
-struct MountOptions {
-    flags: Option<MountFlags>,
-}
+#[derive(Debug, Clone)]
+pub(crate) struct Options(MountFlags);
 
 impl Options {
     pub(crate) fn random(random: &mut Random) -> Self {
-        Self(MountOptions {
-            flags: Some(random.pick(&[
-                MountFlags::RDONLY,
-                MountFlags::NOEXEC,
-                MountFlags::NODEV,
-                MountFlags::RDONLY.union(MountFlags::NOEXEC),
-            ])),
-        })
+        Self(random.pick(&[
+            MountFlags::RDONLY,
+            MountFlags::NOEXEC,
+            MountFlags::NODEV,
+            MountFlags::RDONLY.union(MountFlags::NOEXEC),
+        ]))
     }
+}
+
+pub(crate) fn make_pipe(path: &Path) {
+    rustix::fs::mknodat(CWD, path, FileType::Fifo, Mode::empty(), 0).expect("root may do that");
+}
+
+/// Another name for `/dev/null`.
+pub(crate) fn make_null(path: &Path) {
+    let device = rustix::fs::makedev(1, 3);
+    rustix::fs::mknodat(CWD, path, FileType::CharacterDevice, Mode::empty(), device)
+        .expect("root may do that");
 }
 
 pub(crate) fn mount(path: &Path) {
@@ -129,7 +140,14 @@ pub(crate) fn mount(path: &Path) {
 }
 
 pub(crate) fn restrict(path: &Path, options: &Options) {
-    let flags = options.0.flags.unwrap_or(MountFlags::empty());
+    remount(path, options.0);
+}
+
+pub(crate) fn free(path: &Path) {
+    remount(path, MountFlags::empty());
+}
+
+fn remount(path: &Path, flags: MountFlags) {
     rustix::mount::mount_remount(path, MountFlags::BIND | flags, c"").expect("root mounts");
 }
 

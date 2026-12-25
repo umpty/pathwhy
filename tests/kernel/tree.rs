@@ -7,8 +7,6 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{PermissionsExt, chown, lchown, symlink};
 use std::path::{Path, PathBuf};
 
-use rustix::fs::{CWD, FileType, Mode};
-
 use crate::random::Random;
 use crate::system;
 use crate::worker::{Task, Worker};
@@ -36,6 +34,7 @@ struct Item {
     uid: u32,
     gid: u32,
     list: system::List,
+    has_list: bool,
     flags: system::Flags,
 }
 
@@ -60,6 +59,7 @@ impl Tree {
             uid: 0,
             gid: 0,
             list: system::List::default(),
+            has_list: false,
             flags: system::Flags::default(),
         }];
         for number in 0..DIRECTORIES {
@@ -129,7 +129,7 @@ impl Tree {
 
     fn free(&self) {
         for (path, _) in &self.mounts {
-            system::restrict(path, &system::Options::default());
+            system::free(path);
         }
     }
 
@@ -144,9 +144,11 @@ impl Tree {
     /// Whether the entries of the list do not count, because the group bits of the
     /// mode are all zero.
     pub(crate) fn has_empty_mask(&self, path: &Path) -> bool {
-        self.items.iter().any(|item| {
-            path.starts_with(&item.path) && item.list.is_set() && item.mode & 0o070 == 0
-        })
+        system::List::HAS_MASK
+            && self
+                .items
+                .iter()
+                .any(|item| path.starts_with(&item.path) && item.has_list && item.mode & 0o070 == 0)
     }
 
     /// A path to something in the tree, often on a detour.
@@ -161,7 +163,7 @@ impl Tree {
             path.clone_from(&links[random.below(links.len())].path);
         }
         if random.one_in(6) {
-            let name = path.file_name().map(ToOwned::to_owned).unwrap_or_default();
+            let name = path.file_name().map_or_default(ToOwned::to_owned);
             path.push("..");
             path.push(name);
         }
@@ -311,7 +313,8 @@ impl Item {
                 mode |= 0o777;
             }
         }
-        let list = if random.one_in(2) && matches!(kind, Kind::Directory | Kind::Program) {
+        let has_list = random.one_in(2) && matches!(kind, Kind::Directory | Kind::Program);
+        let list = if has_list {
             system::List::random(random, kind == Kind::Directory)
         } else {
             system::List::default()
@@ -324,6 +327,7 @@ impl Item {
             uid: random.pick(&users),
             gid: random.pick(&groups),
             list,
+            has_list,
             flags: if has_flags {
                 system::Flags::random(random)
             } else {
@@ -344,20 +348,8 @@ impl Item {
                 writeln!(file, "#!{}\nexit 0", interpreter.display()).expect("there is space");
             }
             Kind::Link(target) => symlink(target, path).expect("root may do that"),
-            Kind::Pipe => rustix::fs::mknodat(CWD, path, FileType::Fifo, Mode::empty(), 0)
-                .expect("root may do that"),
-            Kind::Null => {
-                let null = fs::metadata("/dev/null").expect("every system has it");
-                let device = std::os::unix::fs::MetadataExt::rdev(&null);
-                rustix::fs::mknodat(
-                    CWD,
-                    path,
-                    FileType::CharacterDevice,
-                    Mode::empty(),
-                    device.try_into().expect("it is a small number"),
-                )
-                .expect("root may do that");
-            }
+            Kind::Pipe => system::make_pipe(path),
+            Kind::Null => system::make_null(path),
         }
     }
 
