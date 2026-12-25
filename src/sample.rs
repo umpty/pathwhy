@@ -5,11 +5,11 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use crate::acl::AccessList;
-use crate::fix::{Change, Remedy, remedies};
+use crate::fix::{Change, Holder, Remedy, remedies};
 use crate::judge::{Action, Judgement, Platform, Unseen, World, judge};
 use crate::node::{Flags, Kind, Mount, Node};
 use crate::perm::Perm;
-use crate::rule::{Class, Use};
+use crate::rule::Use;
 use crate::subject::{Capabilities, Origin, Subject};
 use crate::words::Names;
 
@@ -138,13 +138,10 @@ impl Machine {
     /// Does what the command of the change would do.
     pub(crate) fn apply(&mut self, change: &Change) {
         match change {
-            Change::Mode {
-                path, class, add, ..
-            } => {
-                let shift = match class {
-                    Class::Owner => 6,
-                    Class::Group => 3,
-                    Class::Others => 0,
+            Change::Mode { path, holder, add } => {
+                let shift = match holder {
+                    Holder::Owner | Holder::AnyExecute => 6,
+                    Holder::Group(_) => 3,
                 };
                 self.at(path).mode |= add.bits() << shift;
             }

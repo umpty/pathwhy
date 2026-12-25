@@ -20,14 +20,24 @@ const WITHOUT_MODES: [&str; 6] = ["vfat", "msdos", "exfat", "ntfs3", "iso9660", 
 /// File systems that cannot be written at all.
 const NEVER_WRITTEN: [&str; 4] = ["squashfs", "erofs", "iso9660", "cramfs"];
 
+/// Whom new bits of the mode are for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Holder {
+    /// The owner, who is the user that asks.
+    Owner,
+    /// The owner, because macOS executes a file only when its mode has one execute
+    /// bit. Whoever the access list lets execute it can do so from then on.
+    AnyExecute,
+    Group(u32),
+}
+
 /// A change that a command can make.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Change {
-    /// Adds bits to one third of the mode.
+    /// Adds bits to the mode.
     Mode {
         path: PathBuf,
-        class: Class,
-        gid: u32,
+        holder: Holder,
         add: Perm,
     },
     /// Sets entries of a POSIX list. The first one is that of the user, and the
@@ -348,23 +358,22 @@ fn open_on_linux(
     if WITHOUT_MODES.contains(&node.mount.kind.as_str()) {
         return Remedy::Advice(Advice::MountOptions(Rc::clone(&node.mount)));
     }
-    let mode = |class, has: Perm| {
+    let mode = |holder, has: Perm| {
         Remedy::Change(Change::Mode {
             path: path.to_owned(),
-            class,
-            gid: node.gid,
+            holder,
             add: missing & !has,
         })
     };
     if node.uid == subject.uid {
-        return mode(Class::Owner, node.owner_has());
+        return mode(Holder::Owner, node.owner_has());
     }
     let entries = match &node.list {
         AccessList::Posix(entries) => entries.as_slice(),
         AccessList::None => &[],
         AccessList::Unsupported | AccessList::Unreadable | AccessList::Extended(_) => {
             return if subject.is_in(node.gid) {
-                mode(Class::Group, node.group_has())
+                mode(Holder::Group(node.gid), node.group_has())
             } else {
                 Remedy::Advice(Advice::NoLists {
                     path: path.to_owned(),
@@ -466,10 +475,19 @@ fn open_on_macos(
     }
     let mut changes = Vec::new();
     if !add.is_empty() {
+        let lets_others = match &node.list {
+            AccessList::Extended(entries) => entries.iter().any(|ace| ace.allows),
+            _ => false,
+        };
+        let is_for_owner = macos::is_owner(node, subject) && !lets_others;
+        let wakes_list = wanted.iter().any(|(_, basis)| basis.is_none());
         changes.push(Remedy::Change(Change::Mode {
             path: path.to_owned(),
-            class: Class::Owner,
-            gid: node.gid,
+            holder: if wakes_list && !is_for_owner {
+                Holder::AnyExecute
+            } else {
+                Holder::Owner
+            },
             add,
         }));
     }

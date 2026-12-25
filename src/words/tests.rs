@@ -285,15 +285,21 @@ fn tells_who_else_gains() {
         platform: LINUX,
         root: machine.root(),
     };
-    let mode = |class| Change::Mode {
+    let mode = |holder| Change::Mode {
         path: "/srv/f".into(),
-        class,
-        gid: DEV,
-        add: Perm::R,
+        holder,
+        add: Perm::X,
     };
     let gains = |change: &Change| words.others_who_gain(change);
-    assert_eq!(gains(&mode(Class::Owner)), None);
-    assert_eq!(gains(&mode(Class::Group)).as_deref(), Some("group dev"));
+    assert_eq!(gains(&mode(Holder::Owner)), None);
+    assert_eq!(
+        gains(&mode(Holder::Group(DEV))).as_deref(),
+        Some("group dev")
+    );
+    assert_eq!(
+        gains(&mode(Holder::AnyExecute)).as_deref(),
+        Some("its owner and whoever its access list lets execute it")
+    );
     let remount = |is_back| Change::Remount {
         mount: mount("ext4"),
         is_back,

@@ -4,7 +4,7 @@ use std::ffi::OsString;
 use std::path::Path;
 
 use crate::acl::{PosixEntry, Tag, Who};
-use crate::fix::{Advice, Change};
+use crate::fix::{Advice, Change, Holder};
 use crate::judge::{Action, Blocker, Judgement, Note, Platform, Step, Verdict};
 use crate::node::{Enforcement, Kind, Mount, Node};
 use crate::perm::Perm;
@@ -357,13 +357,10 @@ impl<N: Names> Words<'_, N> {
             command
         };
         Some(match change {
-            Change::Mode {
-                path, class, add, ..
-            } => {
-                let class = match class {
-                    Class::Owner => 'u',
-                    Class::Group => 'g',
-                    Class::Others => 'o',
+            Change::Mode { path, holder, add } => {
+                let class = match holder {
+                    Holder::Owner | Holder::AnyExecute => 'u',
+                    Holder::Group(_) => 'g',
                 };
                 words(&["chmod", &format!("{class}+{}", add.letters())], path)
             }
@@ -425,21 +422,17 @@ impl<N: Names> Words<'_, N> {
     /// Who gains from a change besides the user who asks.
     pub(crate) fn others_who_gain(&self, change: &Change) -> Option<String> {
         match change {
-            Change::Mode {
-                class: Class::Group,
-                gid,
-                ..
-            } => Some(format!("group {}", self.group(*gid))),
-            Change::Mode {
-                class: Class::Others,
-                ..
-            }
-            | Change::Flag { is_back: false, .. }
-            | Change::Remount { is_back: false, .. } => {
+            Change::Mode { holder, .. } => match holder {
+                Holder::Owner => None,
+                Holder::AnyExecute => {
+                    Some("its owner and whoever its access list lets execute it".to_owned())
+                }
+                Holder::Group(gid) => Some(format!("group {}", self.group(*gid))),
+            },
+            Change::Flag { is_back: false, .. } | Change::Remount { is_back: false, .. } => {
                 Some("everybody whom the mode lets".to_owned())
             }
-            Change::Mode { .. }
-            | Change::Entries { .. }
+            Change::Entries { .. }
             | Change::Ace { .. }
             | Change::Flag { .. }
             | Change::Remount { .. } => None,
