@@ -75,14 +75,13 @@ impl<N: Names> Words<'_, N> {
         }
     }
 
-    /// The step that says the most about an access that is allowed: the last one.
+    /// The step that says the most about an access that is allowed: the last one, or
+    /// that of the program itself, before those of what the kernel starts for it.
     pub(crate) fn reason(&self, judgement: &Judgement) -> Option<String> {
-        let step = judgement
-            .steps
-            .iter()
-            .rev()
-            .find(|step| matches!(step.answer, Answer::Allowed(_)))?;
-        self.step(step)
+        let is_allowed = |step: &&Step| matches!(step.answer, Answer::Allowed(_));
+        let mut steps = judgement.steps.iter().filter(is_allowed);
+        let executed = steps.clone().find(|step| step.purpose == Use::Execute);
+        self.step(executed.or_else(|| steps.next_back())?)
     }
 
     /// One step in a sentence, unless nothing is known about it.

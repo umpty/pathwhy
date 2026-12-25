@@ -61,13 +61,13 @@ One command installs and updates it on Linux and macOS, with the umpty installer
 
 ## Budgets
 
-`cargo bench` runs the measurements in `benches/budgets.rs`, each 200 times. Measured on the runners of GitHub, the 99th percentile:
+`cargo bench` runs the measurements in `benches/budgets.rs`, each 200 times. The 99th percentile on an Apple M4 Max, for Linux in a container:
 
 | Budget | Target | Linux | macOS |
 |---|---|---|---|
-| Start, `--version` | under 50 ms | 1 ms | 7 ms |
-| One question about a path of ten directories | under 50 ms | 1 ms | 20 ms |
-| The same about another user | under 50 ms | 8 ms | 26 ms |
+| Start, `--version` | under 50 ms | 1 ms | 4 ms |
+| One question about a path of ten directories | under 50 ms | 1 ms | 7 ms |
+| The same about another user | under 50 ms | 2 ms | 10 ms |
 
 Most of the time goes to `id`, which knows the groups of an account.
 
