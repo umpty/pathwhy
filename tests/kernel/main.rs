@@ -269,6 +269,7 @@ fn repair(tree: &Tree, workers: &mut [Worker], random: &mut Random, tally: &mut 
             continue;
         }
         let is_for_one = fixes.iter().all(|fix| fix["opens_to"].is_null());
+        let had = tree.survey_one(&mut workers[chosen]);
         let before = is_for_one.then(|| tree.survey(workers, chosen));
         for command in &commands {
             let status = Command::new(command[0])
@@ -289,6 +290,15 @@ fn repair(tree: &Tree, workers: &mut [Worker], random: &mut Random, tally: &mut 
                 identity.name,
                 path.display()
             ));
+        }
+        let has = tree.survey_one(&mut workers[chosen]);
+        for (known, now) in had.iter().zip(&has) {
+            if known.lost(now) {
+                tally.wrong += 1;
+                say(&format!(
+                    "WRONG in tree {seed}: {commands:?} took {known:?} and left {now:?}"
+                ));
+            }
         }
         if let Some(before) = before {
             let after = tree.survey(workers, chosen);
@@ -317,6 +327,13 @@ struct Finding {
 }
 
 impl Finding {
+    fn lost(&self, now: &Self) -> bool {
+        self.results
+            .iter()
+            .zip(&now.results)
+            .any(|(old, new)| old == "done" && new != "done")
+    }
+
     fn lost_or_gained(&self, now: &Self) -> bool {
         self.results
             .iter()
@@ -335,17 +352,24 @@ impl Tree {
             if place == except || worker.identity.uid == 0 || worker.identity.options.is_empty() {
                 continue;
             }
-            for path in self.paths() {
-                findings.push(Finding {
-                    user: worker.identity.name.clone(),
-                    results: [Task::AskRead, Task::AskWrite, Task::AskExecute]
-                        .into_iter()
-                        .map(|task| worker.run(task, &path))
-                        .collect(),
-                    had_empty_mask: self.has_empty_mask(&path),
-                    path,
-                });
-            }
+            findings.extend(self.survey_one(worker));
+        }
+        findings
+    }
+
+    /// Everything that one user can do.
+    fn survey_one(&self, worker: &mut Worker) -> Vec<Finding> {
+        let mut findings = Vec::new();
+        for path in self.paths() {
+            findings.push(Finding {
+                user: worker.identity.name.clone(),
+                results: [Task::AskRead, Task::AskWrite, Task::AskExecute]
+                    .into_iter()
+                    .map(|task| worker.run(task, &path))
+                    .collect(),
+                had_empty_mask: self.has_empty_mask(&path),
+                path,
+            });
         }
         findings
     }
