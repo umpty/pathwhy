@@ -177,6 +177,7 @@ impl<W: World> Walk<'_, W> {
             }
             Ok(Program::Nothing | Program::Other) => {
                 self.block(path, Some(node), Rule::NoProgram, Code::ENOEXEC);
+                self.judgement.notes.push(Note::ShellRuns(path.to_owned()));
             }
         }
     }

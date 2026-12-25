@@ -33,6 +33,8 @@ pub(crate) struct Surroundings {
     pub(crate) users: Option<&'static str>,
     /// The settings of the unit of systemd that it runs in.
     pub(crate) unit: Vec<String>,
+    /// The arguments of `docker run` for a container that it runs in.
+    pub(crate) container: Vec<String>,
 }
 
 #[cfg(target_os = "linux")]
@@ -110,6 +112,18 @@ impl Identity {
         }
     }
 
+    /// The same in a container with this name.
+    pub(crate) fn command_in(&self, name: &str, programs: &Path, program: &str) -> Command {
+        let mut command = Command::new("docker");
+        command
+            .args(["exec", name])
+            .arg(programs.join("worker"))
+            .arg("--as")
+            .args(&self.become_it)
+            .arg(programs.join(program));
+        command
+    }
+
     /// A command that runs a program as this identity with everything that the
     /// process with this number sees.
     pub(crate) fn command_beside(&self, pid: &str, programs: &Path, program: &str) -> Command {
@@ -151,6 +165,7 @@ impl Identity {
             root,
             users,
             unit,
+            container,
         } = &self.surroundings;
         let mut lines = String::new();
         let mut command = if !unit.is_empty() {
@@ -160,6 +175,10 @@ impl Identity {
                 command.args(["--property", setting]);
             }
             command.arg(program);
+            command
+        } else if !container.is_empty() {
+            let mut command = Command::new("docker");
+            command.arg("run").args(container).arg(program);
             command
         } else if enter.is_some() || users.is_some() {
             let mut command = Command::new("unshare");

@@ -2,7 +2,8 @@ use proptest::prelude::*;
 
 use super::*;
 use crate::judge::{Action, Verdict, World};
-use crate::node::{Flags, Kind};
+use crate::node::{Enforcement, Flags, Kind};
+use crate::rule::Code;
 use crate::sample::{ANN, BOB, DEV, LINUX, Machine, OPS, node, root, user};
 use crate::words::Words;
 
@@ -387,17 +388,19 @@ fn a_change_that_other_programs_refuse_comes_with_a_warning() {
 }
 
 #[test]
-fn a_private_key_is_never_opened_to_others() {
+fn a_key_of_ssh_is_not_opened_to_others() {
     // Put together here, so that no scanner takes the test for a leak.
     let header = |kind: &str| format!("-----BEGIN {kind} KEY-----\n");
     let key = format!("comment\n{}x\n", header("OPENSSH PRIVATE"));
+    let tls = header("RSA PRIVATE");
     let public = header("PUBLIC");
     let text = format!("it starts with {}", header("PRIVATE"));
     let mut machine = Machine::new(LINUX);
     machine.directory("/srv/.ssh", 0o700, ANN, DEV);
     for (path, contents) in [
         ("/srv/.ssh/work", key.as_str()),
-        ("/srv/putty", "PuTTY-User-Key-File-3: ssh-ed25519\n"),
+        ("/srv/moved", &key),
+        ("/srv/site.key", &tls),
         ("/srv/public", &public),
         ("/srv/text", &text),
     ] {
@@ -412,17 +415,31 @@ fn a_private_key_is_never_opened_to_others() {
              ann, or give bob another key"
         )
     };
-    for platform in [LINUX, Platform::MacOs] {
-        machine.platform = platform;
-        for action in [Action::Read, Action::Write] {
-            for path in ["/srv/.ssh/work", "/srv/putty"] {
-                assert_eq!(told(&machine, &bob(), action, path), [refusal(path)]);
-            }
-            for path in ["/srv/public", "/srv/text", "/srv/own"] {
-                let told = told(&machine, &bob(), action, path);
-                assert!(!told[0].starts_with("none"), "{told:?}");
-            }
+    for action in [Action::Read, Action::Write] {
+        for path in ["/srv/.ssh/work", "/srv/moved"] {
+            assert_eq!(told(&machine, &bob(), action, path), [refusal(path)]);
         }
+        for path in ["/srv/site.key", "/srv/public", "/srv/text", "/srv/own"] {
+            let told = told(&machine, &bob(), action, path);
+            assert!(!told[0].starts_with("none"), "{told:?}");
+        }
+    }
+    let warned = |machine: &Machine, action, path| opened(machine, &bob(), action, path).pop();
+    assert_eq!(
+        warned(&machine, Action::Read, "/srv/site.key").unwrap(),
+        "/srv/site.key holds a private key, which bob can then copy, and a program that wants it \
+         private can refuse it"
+    );
+    machine.platform = Platform::MacOs;
+    assert_eq!(
+        told(&machine, &bob(), Action::Read, "/srv/.ssh/work")[1],
+        "chmod +a 'user:bob allow read' /srv/.ssh/work"
+    );
+    for (action, end) in [(Action::Read, "copy"), (Action::Write, "replace")] {
+        assert_eq!(
+            warned(&machine, action, "/srv/.ssh/work").unwrap(),
+            format!("/srv/.ssh/work holds a private key, which bob can then {end}")
+        );
     }
 }
 
@@ -436,12 +453,64 @@ fn a_key_that_cannot_be_read_is_known_by_its_name() {
         ("/home/ann/.ssh/known_hosts.old", false),
         ("/home/ann/.ssh/config", false),
         ("/etc/ssh/ssh_host_rsa_key", true),
-        ("/etc/ssl/private/site.key", true),
         ("/srv/id_rsa", true),
-        ("/srv/monkey", false),
+        ("/srv/id_rsa.pub", false),
+        ("/srv/id_map.csv", false),
+        ("/srv/talk.key", false),
+        ("/srv/hot_key", false),
     ] {
-        assert_eq!(is_name_of_key(Path::new(path)), expected, "{path}");
+        let path = Path::new(path);
+        let is_in_ssh = path.parent().unwrap().ends_with(".ssh");
+        assert_eq!(has_name_of_key(path, is_in_ssh), expected, "{path:?}");
     }
+    let mut machine = Machine::new(LINUX);
+    machine.file("/srv/id_rsa", 0o600, ANN, DEV);
+    machine.close("/srv/id_rsa");
+    let told = told(&machine, &bob(), Action::Read, "/srv/id_rsa");
+    assert!(told[0].starts_with("none: /srv/id_rsa may be a private key"));
+}
+
+#[test]
+fn a_door_to_root_comes_with_a_warning() {
+    let mut machine = Machine::new(LINUX);
+    let ask = |machine: &Machine| opened(machine, &bob(), Action::Write, "/srv/docker.sock").pop();
+    machine.add("/srv/docker.sock", node(Kind::Socket, 0o660, 0, DEV));
+    assert_eq!(
+        ask(&machine).unwrap(),
+        "whoever may use this socket can act as root on the host"
+    );
+    machine.add("/srv/docker.sock", node(Kind::Socket, 0o660, ANN, DEV));
+    assert_eq!(
+        ask(&machine).unwrap(),
+        "whoever may use this socket can act as ann"
+    );
+    machine.add("/srv/disk", node(Kind::BlockDevice, 0o660, 0, 0));
+    machine.kernel = None;
+    let lines = opened(&machine, &bob(), Action::Read, "/srv/disk");
+    assert!(lines[1].contains("every file on the disk"), "{lines:?}");
+}
+
+#[test]
+fn a_file_behind_a_program_is_opened_below_it() {
+    let mut machine = Machine::new(LINUX);
+    machine.directory("/srv/pool", 0o755, 0, 0);
+    machine.file("/srv/pool/f", 0o640, ANN, OPS);
+    machine.file("/srv/pool/w", 0o660, ANN, DEV);
+    machine.mount("/srv/pool", |mount| {
+        mount.enforcement = Enforcement::Twice;
+        mount.kind = "fuse.mergerfs".to_owned();
+    });
+    machine.kernel = Some(Err(Code::EACCES));
+    assert_eq!(
+        told(&machine, &bob(), Action::Write, "/srv/pool/f"),
+        ["chmod g+w /srv/pool/f"]
+    );
+    assert_eq!(
+        told(&machine, &bob(), Action::Read, "/srv/pool/w"),
+        [
+            "open what is below /srv/pool to bob: fuse.mergerfs does not have to look at the access list of /srv/pool/w"
+        ]
+    );
 }
 
 #[test]

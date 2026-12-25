@@ -38,6 +38,8 @@ struct Place {
     users: Option<&'static str>,
     /// The settings of a unit of systemd that the process runs in.
     unit: &'static [&'static str],
+    /// The arguments of `docker run` for a container that the process runs in.
+    container: &'static [&'static str],
     /// A condition for a shell. Without it the place is left out, unless every place
     /// is wanted.
     needs: &'static str,
@@ -55,6 +57,7 @@ const PLAIN: Place = Place {
     root: None,
     users: None,
     unit: &[],
+    container: &[],
     needs: "true",
     tells: &[],
     who: &[(61001, 62001, 0), (0, 0, u64::MAX)],
@@ -261,6 +264,18 @@ const PLACES: &[Place] = &[
         ..PLAIN
     },
     Place {
+        name: "a unit with an empty home",
+        prepare: "mkdir -p /home/pathwhy; echo x > /home/pathwhy/f; chmod 644 /home/pathwhy/f",
+        needs: "test -d /run/systemd/system",
+        unit: &["ProtectHome=tmpfs", "BindPaths=$B"],
+        tells: &["which ProtectHome=tmpfs in its unit gives it"],
+        questions: &[
+            ("read", Task::Read, "/home/pathwhy/f", Answer),
+            ("read", Task::Read, "/home", Answer),
+        ],
+        ..PLAIN
+    },
+    Place {
         name: "a unit whose control group refuses devices",
         prepare: "mknod -m 666 $P/fuse c 10 229; mknod -m 666 $P/null c 1 3",
         needs: "test -d /run/systemd/system",
@@ -270,6 +285,75 @@ const PLACES: &[Place] = &[
             ("read", Task::Read, "null", Answer),
             ("read", Task::Read, "fuse", AnswerOrUnknown),
             ("write", Task::Write, "fuse", AnswerOrUnknown),
+        ],
+        ..PLAIN
+    },
+    Place {
+        name: "a container of Docker",
+        prepare: "echo x > $P/f; chmod 644 $P/f; mkdir -m 777 $P/box; mknod -m 666 $P/fuse c 10 229",
+        needs: "command -v docker && test -S /var/run/docker.sock",
+        container: &[
+            "--rm",
+            "--interactive",
+            "--pid=host",
+            "--name=pathwhy-place",
+            "--volume=$B:$B",
+            "--workdir=/",
+            "ubuntu:24.04",
+        ],
+        tells: &["confines the process with docker-default"],
+        questions: &[
+            ("read", Task::Read, "/etc/passwd", Answer),
+            ("write", Task::Write, "/etc/passwd", Answer),
+            ("read", Task::Read, "/etc/shadow", Answer),
+            ("execute", Task::Execute, "/usr/bin/true", Answer),
+            ("read", Task::Read, "f", Answer),
+            ("create", Task::MakeFile, "box/new", Answer),
+            ("read", Task::Read, "fuse", AnswerOrUnknown),
+            (
+                "write",
+                Task::Write,
+                "/proc/sys/kernel/hostname",
+                AnswerOrUnknown,
+            ),
+        ],
+        ..PLAIN
+    },
+    Place {
+        name: "disks that mergerfs puts together",
+        prepare: "mkdir -p $P/closed/films $P/listed/songs $P/open/box $P/pool; cd $P; \
+            for f in closed/films/f listed/songs/f open/f open/box/f; do echo x > $f; \
+            chmod 666 $f; done; echo x > open/private; chmod 600 open/private; \
+            chmod 777 open/box closed/films; setfacl -m u:61001:--- listed/songs/f; \
+            echo x > open/lent; chmod 600 open/lent; setfacl -m u:61001:rw- open/lent; \
+            mergerfs -o allow_other,minfreespace=0 $P/open:$P/closed:$P/listed $P/pool; chmod 700 closed",
+        questions: &[
+            ("read", Task::Read, "pool/films/f", AnswerOrUnknown),
+            ("write", Task::Write, "pool/films/f", AnswerOrUnknown),
+            ("create", Task::MakeFile, "pool/films/new", AnswerOrUnknown),
+            ("delete", Task::Unlink, "pool/films/f", AnswerOrUnknown),
+            ("read", Task::Read, "pool/songs/f", AnswerOrUnknown),
+            ("read", Task::Read, "pool/lent", AnswerOrUnknown),
+            ("read", Task::Read, "pool/f", AnswerOrUnknown),
+            ("read", Task::Read, "pool/private", AnswerOrUnknown),
+            ("create", Task::MakeFile, "pool/box/new", AnswerOrUnknown),
+        ],
+        ..PLAIN
+    },
+    Place {
+        name: "a directory that bindfs shows again",
+        prepare: "mkdir -p $P/from/box $P/to $P/mine; cd $P/from; for f in f lent kept box/f; do \
+            echo x > $f; chmod 604 $f; done; chmod 777 box; chmod 600 lent; \
+            setfacl -m u:61001:rw- lent; setfacl -m u:61001:--- kept; \
+            bindfs $P/from $P/to; bindfs --mirror=61001 $P/from $P/mine",
+        questions: &[
+            ("read", Task::Read, "to/f", AnswerOrUnknown),
+            ("read", Task::Read, "to/lent", AnswerOrUnknown),
+            ("read", Task::Read, "to/kept", AnswerOrUnknown),
+            ("write", Task::Write, "to/f", AnswerOrUnknown),
+            ("delete", Task::Unlink, "to/box/f", AnswerOrUnknown),
+            ("read", Task::Read, "mine/lent", AnswerOrUnknown),
+            ("write", Task::Write, "mine/f", AnswerOrUnknown),
         ],
         ..PLAIN
     },
@@ -327,6 +411,10 @@ fn compare_place(base: &Path, program: &Path, place: &Place, directory: &Path) -
         let (place, programs) = (directory.display(), base.display());
         format!("set -e; P={place}; B={programs}; {lines}")
     };
+    let named = |text: &str| {
+        text.replace("$P", &directory.display().to_string())
+            .replace("$B", &base.display().to_string())
+    };
     let status = Command::new("sh")
         .args(["-c", &script(place.prepare)])
         .status()
@@ -340,15 +428,8 @@ fn compare_place(base: &Path, program: &Path, place: &Place, directory: &Path) -
             enter: (!place.enter.is_empty()).then(|| script(place.enter)),
             root: place.root.map(|root| directory.join(root)),
             users: place.users,
-            unit: place
-                .unit
-                .iter()
-                .map(|setting| {
-                    setting
-                        .replace("$P", &directory.display().to_string())
-                        .replace("$B", &base.display().to_string())
-                })
-                .collect(),
+            unit: place.unit.iter().map(|setting| named(setting)).collect(),
+            container: place.container.iter().map(|word| named(word)).collect(),
         };
         let identity = Identity::of(uid, gid, capabilities, surroundings);
         let mut worker = Worker::start(identity.clone(), program);
@@ -366,17 +447,22 @@ fn compare_place(base: &Path, program: &Path, place: &Place, directory: &Path) -
                     "allowed" => real == "done",
                     "denied" => {
                         let first = &answer["blockers"][0];
-                        let has_doubt = answer["unjudged"]
-                            .as_array()
-                            .is_some_and(|told| !told.is_empty());
-                        if first["rule"] == "unexplained" {
-                            // The kernel may know better only where a doubt was told.
-                            has_doubt && real != "done"
+                        let told = answer["unjudged"].as_array().map_or(&[][..], Vec::as_slice);
+                        // A file system with rules of its own, such as /proc, is asked
+                        // before its mount, and can refuse with another error.
+                        let may_refuse_first = first["rule"] == "read-only-mount"
+                            && told.iter().any(|doubt| doubt["what"] == "file-system");
+                        // The kernel may know better only where a doubt was told.
+                        if may_refuse_first || first["rule"] == "unexplained" {
+                            !told.is_empty() && real != "done"
                         } else {
                             first["error"] == real.as_str()
                         }
                     }
-                    "unknown" => due == AnswerOrUnknown || asker == "itself",
+                    "unknown" => {
+                        let may_hide = asker == "itself" && place.container.is_empty();
+                        due == AnswerOrUnknown || may_hide
+                    }
                     _ => false,
                 };
                 judged += u64::from(verdict != "unknown");
@@ -396,6 +482,12 @@ fn compare_place(base: &Path, program: &Path, place: &Place, directory: &Path) -
                     ));
                 }
             }
+        }
+        drop(worker);
+        if !place.container.is_empty() {
+            let _ = Command::new("docker")
+                .args(["rm", "--force", "pathwhy-place"])
+                .output();
         }
     }
     for text in place.tells {
@@ -431,7 +523,8 @@ fn askers(
     let is_like_everybody = place.enter.is_empty()
         && place.root.is_none()
         && place.users.is_none()
-        && place.unit.is_empty();
+        && place.unit.is_empty()
+        && place.container.is_empty();
     if is_like_everybody {
         let options = identity.options.clone();
         askers.push(("root about the user", program(), options));
@@ -443,7 +536,11 @@ fn askers(
     };
     // Nobody can be put into the control group of a unit.
     if place.unit.is_empty() {
-        let command = identity.command_beside(&pid, &inside, PROGRAM);
+        let command = if place.container.is_empty() {
+            identity.command_beside(&pid, &inside, PROGRAM)
+        } else {
+            identity.command_in("pathwhy-place", &inside, PROGRAM)
+        };
         askers.push(("itself", command, Vec::new()));
     }
     askers

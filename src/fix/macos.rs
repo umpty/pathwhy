@@ -66,6 +66,7 @@ pub(super) fn open(
         changes.push(Remedy::Change(Change::Mode {
             path: path.to_owned(),
             node: Rc::new(node.clone()),
+            is_key: false,
             holder: if is_first_bit && (lets_others || !is_for_owner) {
                 Holder::AnyExecute
             } else {
@@ -126,6 +127,8 @@ pub(super) fn allow(path: &Path, node: &Node, subject: &Subject, missing: &[Miss
     }
     Remedy::Change(Change::Ace {
         path: path.to_owned(),
+        is_key: false,
+        kind: node.kind,
         uid: subject.uid,
         words: missing
             .iter()

@@ -166,6 +166,10 @@ impl System {
             Some(Doubt::SecurityModule {
                 name: "SELinux", ..
             }) if !is_enforcing => {}
+            Some(Doubt::SecurityModule {
+                name: "AppArmor",
+                profile: Some(profile),
+            }) if profile == "docker-default" => surroundings.notes.push(Note::DockerProfile),
             Some(doubt) => surroundings.doubts.push(doubt),
             None if is_enforcing => surroundings.doubts.push(Doubt::SecurityModule {
                 name: "SELinux",

@@ -31,6 +31,8 @@ pub(crate) struct Machine {
     targets: BTreeMap<PathBuf, PathBuf>,
     contents: BTreeMap<PathBuf, Vec<u8>>,
     unseen: BTreeMap<PathBuf, Unseen>,
+    /// The files whose contents the caller cannot read.
+    closed: Vec<PathBuf>,
     /// What the kernel answers to every question.
     pub(crate) kernel: Option<Result<(), Code>>,
     pub(crate) standing: Option<PathBuf>,
@@ -89,6 +91,7 @@ impl Machine {
             has_only_known_formats: false,
             swap: None,
             unseen: BTreeMap::new(),
+            closed: Vec::new(),
             kernel: None,
             root: None,
         };
@@ -126,6 +129,10 @@ impl Machine {
 
     pub(crate) fn hide(&mut self, path: &str, unseen: Unseen) {
         self.unseen.insert(path.into(), unseen);
+    }
+
+    pub(crate) fn close(&mut self, path: &str) {
+        self.closed.push(path.into());
     }
 
     /// Mounts something here, with everything that is below already.
@@ -227,6 +234,9 @@ impl World for Machine {
     }
 
     fn read(&self, file: &Path, from: u64, length: usize) -> Result<Vec<u8>, Unseen> {
+        if self.closed.iter().any(|path| path == file) {
+            return Err(Unseen::Hidden);
+        }
         let contents = match (self.contents.get(file), self.platform) {
             (Some(contents), _) => contents.clone(),
             (None, Platform::Linux { .. }) => program::without_loader(),

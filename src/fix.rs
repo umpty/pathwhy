@@ -8,7 +8,7 @@ use std::rc::Rc;
 
 use crate::acl::{AccessList, PosixEntry, Right, Tag};
 use crate::judge::{Judgement, Platform, World};
-use crate::node::{Kind, Mount, Node};
+use crate::node::{Enforcement, Kind, Mount, Node};
 use crate::perm::Perm;
 use crate::rule::{Basis, Rule, Use};
 use crate::rules::linux;
@@ -40,6 +40,8 @@ pub enum Change {
     Mode {
         path: PathBuf,
         node: Rc<Node>,
+        /// The file holds a private key.
+        is_key: bool,
         holder: Holder,
         add: Perm,
     },
@@ -48,6 +50,7 @@ pub enum Change {
     Entries {
         path: PathBuf,
         node: Rc<Node>,
+        is_key: bool,
         /// What the user gains.
         add: Perm,
         entries: Vec<PosixEntry>,
@@ -58,6 +61,8 @@ pub enum Change {
     /// Adds an entry to an extended list.
     Ace {
         path: PathBuf,
+        kind: Kind,
+        is_key: bool,
         uid: u32,
         words: Vec<&'static str>,
         /// The place in the list, when it is not the one that `chmod +a` finds: before
@@ -93,6 +98,11 @@ pub enum Advice {
     NotAlone {
         path: PathBuf,
     },
+    /// Whether access lists count is up to the program behind the file system.
+    OpenBelow {
+        path: PathBuf,
+        mount: Rc<Mount>,
+    },
     /// It takes no access list, or its file system has none.
     NoList {
         path: PathBuf,
@@ -117,6 +127,8 @@ pub enum Advice {
     PrivateKey {
         path: PathBuf,
         owner: u32,
+        /// It was read, and has not only the name of one.
+        is_certain: bool,
     },
     /// Only a new file with other contents can take its place.
     Replace(PathBuf),
@@ -178,15 +190,7 @@ pub fn remedies(world: &impl World, judgement: &Judgement, subject: &Subject) ->
                     changes.push(Remedy::Advice(Advice::Snapshot(path.clone())));
                     continue;
                 }
-                if node.is_owned_by(subject.uid) != Some(true) && is_private_key(world, path, node)
-                {
-                    changes.push(Remedy::Advice(Advice::PrivateKey {
-                        path: path.clone(),
-                        owner: node.uid,
-                    }));
-                    continue;
-                }
-                let opened = open(path, node, subject, platform, judgement);
+                let opened = open_unless_key(world, path, node, subject, judgement);
                 let is_read_only = node.mount.is_read_only || node.mount.is_read_only_everywhere;
                 if is_elsewhere && is_read_only {
                     changes.push(Remedy::Advice(Advice::OpenElsewhere {
@@ -257,24 +261,47 @@ pub fn remedies(world: &impl World, judgement: &Judgement, subject: &Subject) ->
     remedies
 }
 
-/// Whether a file holds a private key, or has the name of one when it cannot be read.
-fn is_private_key(world: &impl World, path: &Path, node: &Node) -> bool {
-    const LONGEST: usize = 32 * 1024;
-    if node.kind != Kind::File {
-        return false;
-    }
-    let is_start = |line: &[u8]| {
-        let line = line.trim_ascii();
-        line.starts_with(b"-----BEGIN ") && line.ends_with(b"PRIVATE KEY-----")
-            || line.starts_with(b"PuTTY-User-Key-File-")
-    };
-    match world.read(path, 0, LONGEST) {
-        Ok(text) => text.split(|byte| *byte == b'\n').any(is_start),
-        Err(_) => is_name_of_key(path),
-    }
+enum Key {
+    None,
+    /// One that `ssh` uses, or something with the name of one that cannot be read.
+    Ssh {
+        is_certain: bool,
+    },
+    /// One of a web server, for example.
+    Other,
 }
 
-fn is_name_of_key(path: &Path) -> bool {
+fn private_key(world: &impl World, path: &Path, node: &Node) -> Key {
+    const LONGEST: usize = 32 * 1024;
+    if node.kind != Kind::File {
+        return Key::None;
+    }
+    let is_in_ssh = path.parent().is_some_and(|parent| parent.ends_with(".ssh"));
+    let Ok(text) = world.read(path, 0, LONGEST) else {
+        return if has_name_of_key(path, is_in_ssh) {
+            Key::Ssh { is_certain: false }
+        } else {
+            Key::None
+        };
+    };
+    let mut key = Key::None;
+    for line in text.split(|byte| *byte == b'\n').map(<[u8]>::trim_ascii) {
+        let is_start = line.starts_with(b"-----BEGIN ") && line.ends_with(b"PRIVATE KEY-----");
+        if is_start && (is_in_ssh || line == OPENSSH_KEY) {
+            return Key::Ssh { is_certain: true };
+        }
+        if is_start || line.starts_with(b"PuTTY-User-Key-File-") {
+            key = Key::Other;
+        }
+    }
+    key
+}
+
+/// The first line of a key that `ssh-keygen` made, in parts so that no scanner takes
+/// it for one.
+const OPENSSH_KEY: &[u8] = concat!("-----BEGIN OPENSSH ", "PRIVATE KEY-----").as_bytes();
+
+fn has_name_of_key(path: &Path, is_in_ssh: bool) -> bool {
     const OTHERS: [&str; 5] = [
         "authorized_keys",
         "known_hosts",
@@ -282,13 +309,25 @@ fn is_name_of_key(path: &Path) -> bool {
         "environment",
         "rc",
     ];
+    const KINDS: [&str; 6] = ["rsa", "dsa", "ecdsa", "ecdsa_sk", "ed25519", "ed25519_sk"];
     let name = path.file_name().unwrap_or_default().to_string_lossy();
-    let has_end = |ends: &[&str]| ends.iter().any(|end| name.ends_with(end));
-    let is_in_ssh = path.parent().is_some_and(|parent| parent.ends_with(".ssh"));
+    let kind = name.strip_prefix("id_").or_else(|| {
+        let name = name.strip_prefix("ssh_host_")?;
+        name.strip_suffix("_key")
+    });
     if is_in_ssh {
-        !has_end(&[".pub"]) && !OTHERS.iter().any(|other| name.starts_with(other))
+        !name.ends_with(".pub") && !OTHERS.iter().any(|other| name.starts_with(other))
     } else {
-        name.starts_with("id_") && !has_end(&[".pub"]) || has_end(&["_key", ".key", ".ppk"])
+        kind.is_some_and(|kind| KINDS.contains(&kind))
+    }
+}
+
+const fn mark_key(remedy: &mut Remedy) {
+    if let Remedy::Change(
+        Change::Mode { is_key, .. } | Change::Entries { is_key, .. } | Change::Ace { is_key, .. },
+    ) = remedy
+    {
+        *is_key = true;
     }
 }
 
@@ -365,6 +404,39 @@ fn remount(mount: &Rc<Mount>, platform: Platform, is_back: bool) -> Remedy {
     }
 }
 
+/// The same as [`open`], except for a private key of `ssh`, which gets none, and with
+/// a mark on what opens another private key.
+fn open_unless_key(
+    world: &impl World,
+    path: &Path,
+    node: &Node,
+    subject: &Subject,
+    judgement: &Judgement,
+) -> Vec<Remedy> {
+    let platform = world.platform();
+    let key = if node.is_owned_by(subject.uid) == Some(true) {
+        Key::None
+    } else {
+        private_key(world, path, node)
+    };
+    // On macOS an entry in a list leaves the mode as it is.
+    let shows_in_mode = platform != Platform::MacOs || !macos::has_list(node);
+    if let Key::Ssh { is_certain } = key
+        && shows_in_mode
+    {
+        return vec![Remedy::Advice(Advice::PrivateKey {
+            path: path.to_owned(),
+            owner: node.uid,
+            is_certain,
+        })];
+    }
+    let mut opened = open(path, node, subject, platform, judgement);
+    if matches!(key, Key::Ssh { is_certain: true } | Key::Other) {
+        opened.iter_mut().for_each(mark_key);
+    }
+    opened
+}
+
 /// Everything that is missing on one file, in as few changes as it takes.
 fn open(
     path: &Path,
@@ -423,10 +495,21 @@ fn open_on_linux(
     if WITHOUT_MODES.contains(&node.mount.kind.as_str()) {
         return Remedy::Advice(Advice::MountOptions(Rc::clone(&node.mount)));
     }
+    if node.mount.enforcement == Enforcement::Twice && node.is_owned_by(subject.uid) != Some(true) {
+        return if subject.is_in(node.gid) {
+            open_without_list(path, node, subject, missing)
+        } else {
+            Remedy::Advice(Advice::OpenBelow {
+                path: path.to_owned(),
+                mount: Rc::clone(&node.mount),
+            })
+        };
+    }
     let mode = |holder, has: Perm| {
         Remedy::Change(Change::Mode {
             path: path.to_owned(),
             node: Rc::new(node.clone()),
+            is_key: false,
             holder,
             add: missing & !has,
         })
@@ -445,6 +528,7 @@ fn open_on_linux(
     Remedy::Change(Change::Entries {
         path: path.to_owned(),
         node: Rc::new(node.clone()),
+        is_key: false,
         add: missing,
         entries: with_entry(entries, subject.uid, perm),
         ends_empty_mask: !entries.is_empty() && node.group_has().is_empty(),
@@ -457,6 +541,7 @@ fn open_without_list(path: &Path, node: &Node, subject: &Subject, missing: Perm)
         Remedy::Change(Change::Mode {
             path: path.to_owned(),
             node: Rc::new(node.clone()),
+            is_key: false,
             holder: Holder::Group(node.gid),
             add: missing & !node.group_has(),
         })

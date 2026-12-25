@@ -10,7 +10,7 @@ lint-kernel:
 	CARGO_BUILD_WARNINGS=deny cargo clippy --locked --test kernel
 
 test-kernel:
-	$(if $(and $(CI),$(filter Linux,$(shell uname))),sudo apt-get update -qq && sudo apt-get install -y -qq btrfs-progs fsverity,@true)
+	$(if $(and $(CI),$(filter Linux,$(shell uname))),sudo apt-get update -qq && sudo apt-get install -y -qq bindfs btrfs-progs fsverity mergerfs,@true)
 	$(if $(CI),cargo --config 'target."cfg(all())".runner = "sudo"' test --locked --test kernel -- --trees $(CI_TREES) --thrown-away yes,@true)
 
 kernel:
