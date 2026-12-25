@@ -225,6 +225,8 @@ pub enum Doubt {
     MaybeScript(PathBuf),
     /// A link of `/proc` that is another file for every process.
     KernelLink(PathBuf),
+    /// A link to another link, before a slash. The versions of macOS differ there.
+    LinkToLink(PathBuf),
     /// The access list could not be read, or names an account that is gone.
     AccessList(PathBuf),
     /// The privacy protection of macOS.
@@ -246,6 +248,7 @@ impl Doubt {
             Self::Failed { .. } => "failed",
             Self::MaybeScript(_) => "maybe-script",
             Self::KernelLink(_) => "kernel-link",
+            Self::LinkToLink(_) => "link-to-link",
             Self::AccessList(_) => "access-list",
             Self::Privacy(_) => "privacy-protection",
             Self::Integrity(_) => "integrity-protection",

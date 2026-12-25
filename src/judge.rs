@@ -208,6 +208,7 @@ pub fn judge(
         platform: world.platform(),
         judgement: Judgement::default(),
         links: 0,
+        went_behind: false,
     };
     let asked = walk.run(action, path);
     let mut judgement = walk.judgement;
@@ -280,6 +281,8 @@ struct Walk<'a, W> {
     platform: Platform,
     judgement: Judgement,
     links: usize,
+    /// Whether the name to make or remove was a link with a slash after it.
+    went_behind: bool,
 }
 
 impl<W: World> Walk<'_, W> {
@@ -697,6 +700,7 @@ impl<W: World> Walk<'_, W> {
             world: self.world,
             platform: self.platform,
             links: 0,
+            went_behind: false,
         };
         walk.run(Action::Read, path);
         self.judgement = walk.judgement;
@@ -813,10 +817,10 @@ impl<W: World> Walk<'_, W> {
         self.platform == Platform::MacOs && ends_in_slash(path)
     }
 
+    /// macOS 26 stops at a link to another link there, and macOS 27 goes on.
     fn behind(&mut self, path: &Path, link: &Node) -> Option<PathBuf> {
-        self.links += 1;
-        if self.links > self.platform.most_links() {
-            self.block(path, Some(link), Rule::TooManyLinks, Code::ELOOP);
+        if std::mem::replace(&mut self.went_behind, true) {
+            self.doubt(Doubt::LinkToLink(path.to_owned()));
             return None;
         }
         let mut target = path.parent()?.join(self.target(path, link)?);

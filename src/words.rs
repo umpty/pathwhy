@@ -279,6 +279,10 @@ impl<N: Names> Words<'_, N> {
             Doubt::KernelLink(path) => {
                 format!("{} leads somewhere else for every process", escape(path))
             }
+            Doubt::LinkToLink(path) => format!(
+                "with a slash at the end, versions of macOS differ about {}, a link to a link",
+                escape(path)
+            ),
             Doubt::AccessList(path) => {
                 format!("the access list of {} cannot be read in full", escape(path))
             }
@@ -299,11 +303,10 @@ impl<N: Names> Words<'_, N> {
             Advice::RunAs { path, uids } => {
                 format!("remove {} as {}", escape(path), self.list(uids))
             }
-            Advice::NoLists { path, mount } => format!(
-                "none for {} alone: {} has no access lists. Give {} to a group they share",
-                self.user(self.subject.uid),
-                point(mount),
-                escape(path)
+            Advice::NoList { path } => format!(
+                "none for {who} alone: {path} takes no access list. Give it to a group of {who}",
+                who = self.user(self.subject.uid),
+                path = escape(path)
             ),
             Advice::MountOptions(mount) => format!(
                 "mount {} with other options: {} stores no owner or mode",

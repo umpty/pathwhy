@@ -3,7 +3,7 @@ use proptest::prelude::*;
 use super::*;
 use crate::judge::{Action, Verdict, World};
 use crate::node::Flags;
-use crate::sample::{ANN, BOB, DEV, LINUX, Machine, OPS, root, user};
+use crate::sample::{ANN, BOB, DEV, LINUX, Machine, OPS, node, root, user};
 use crate::words::Words;
 
 /// The commands and the advice, as they are printed.
@@ -116,7 +116,7 @@ fn a_file_system_without_lists_is_opened_to_a_group_at_most() {
     );
     assert_eq!(
         told(&machine, &bob(), Action::Read, "/srv/f"),
-        ["none for bob alone: / has no access lists. Give /srv/f to a group they share"]
+        ["none for bob alone: /srv/f takes no access list. Give it to a group of bob"]
     );
     machine.mount("/srv", |mount| mount.kind = "vfat".to_owned());
     assert_eq!(
@@ -355,6 +355,24 @@ fn macos_gets_a_place_where_chmod_would_ask_for_one() {
     assert_eq!(
         told(&machine, &bob(), Action::Delete, "/srv/d/link"),
         ["chmod -h +a 'user:bob allow delete' /srv/d/link"]
+    );
+}
+
+#[test]
+fn macos_devices_take_no_list() {
+    let mut machine = Machine::new(Platform::MacOs);
+    machine.directory("/srv/dev", 0o755, 0, 0);
+    let device = node(Kind::CharacterDevice, 0o600, ANN, OPS);
+    machine.add("/srv/dev/disk", device);
+    let told = |subject: &Subject, action| told(&machine, subject, action, "/srv/dev/disk");
+    assert_eq!(told(&bob(), Action::Read), ["chmod g+r /srv/dev/disk"]);
+    assert_eq!(
+        told(&user(BOB, &[]), Action::Write),
+        ["none for bob alone: /srv/dev/disk takes no access list. Give it to a group of bob"]
+    );
+    assert_eq!(
+        told(&bob(), Action::Delete),
+        ["chmod +a 'user:bob allow delete_child' /srv/dev"]
     );
 }
 

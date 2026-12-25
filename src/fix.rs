@@ -82,10 +82,9 @@ pub enum Advice {
         path: PathBuf,
         uids: Vec<u32>,
     },
-    /// The file system has no access lists.
-    NoLists {
+    /// It takes no access list, or its file system has none.
+    NoList {
         path: PathBuf,
-        mount: Rc<Mount>,
     },
     /// Owner and mode come from the options of the mount.
     MountOptions(Rc<Mount>),
@@ -311,7 +310,7 @@ fn unstick(
     subject: &Subject,
     platform: Platform,
 ) -> Remedy {
-    if let (Platform::MacOs, Some(node)) = (platform, node) {
+    if let (Platform::MacOs, Some(node)) = (platform, node.filter(|node| has_list(node))) {
         let words = vec![Right::Delete.word(false)];
         return add_ace(path, node, subject, words, false);
     }
@@ -324,6 +323,38 @@ fn unstick(
         path: path.to_owned(),
         uids,
     })
+}
+
+/// Allows it on the entry alone, and not for all of the directory, unless the entry
+/// takes no list.
+fn allow_removal(
+    (path, node): (&Path, &Node),
+    subject: &Subject,
+    is_denied: bool,
+    judgement: &Judgement,
+) -> Remedy {
+    match &judgement.entry {
+        Some((entry, entry_node)) if has_list(entry_node) => {
+            let words = vec![Right::Delete.word(false)];
+            add_ace(
+                entry,
+                entry_node,
+                subject,
+                words,
+                is_denied && entry == path,
+            )
+        }
+        _ => {
+            let words = vec![Right::DeleteChild.word(true)];
+            add_ace(path, node, subject, words, is_denied)
+        }
+    }
+}
+
+/// Whether macOS takes an access list for this file. It does not for devices, and
+/// for pipes and sockets not in every version.
+fn has_list(node: &Node) -> bool {
+    node.kind.is_stored() && node.list != AccessList::Unsupported
 }
 
 fn add_ace(
@@ -372,14 +403,7 @@ fn open_on_linux(
         AccessList::Posix(entries) => entries.as_slice(),
         AccessList::None => &[],
         AccessList::Unsupported | AccessList::Unreadable | AccessList::Extended(_) => {
-            return if subject.is_in(node.gid) {
-                mode(Holder::Group(node.gid), node.group_has())
-            } else {
-                Remedy::Advice(Advice::NoLists {
-                    path: path.to_owned(),
-                    mount: Rc::clone(&node.mount),
-                })
-            };
+            return open_without_list(path, node, subject, missing);
         }
     };
     let perm = linux::rights(node, subject) | missing;
@@ -388,6 +412,21 @@ fn open_on_linux(
         entries: with_entry(entries, subject.uid, perm),
         ends_empty_mask: !entries.is_empty() && node.group_has().is_empty(),
     })
+}
+
+/// Opens it to the group that the user is in already, or to nobody.
+fn open_without_list(path: &Path, node: &Node, subject: &Subject, missing: Perm) -> Remedy {
+    if subject.is_in(node.gid) {
+        Remedy::Change(Change::Mode {
+            path: path.to_owned(),
+            holder: Holder::Group(node.gid),
+            add: missing & !node.group_has(),
+        })
+    } else {
+        Remedy::Advice(Advice::NoList {
+            path: path.to_owned(),
+        })
+    }
 }
 
 /// The entries to set so that this user has `perm` and nobody else gains.
@@ -436,6 +475,12 @@ fn open_on_macos(
     wanted: &[(Use, Option<&Basis>)],
     judgement: &Judgement,
 ) -> Vec<Remedy> {
+    if !has_list(node) && !macos::is_owner(node, subject) && subject.uid != 0 {
+        let missing = wanted.iter().fold(Perm::NONE, |all, (purpose, _)| {
+            all | macos::needs(*purpose).1
+        });
+        return vec![open_without_list(path, node, subject, missing)];
+    }
     let mut add = Perm::NONE;
     let mut words = Vec::new();
     let mut is_first = false;
@@ -449,14 +494,7 @@ fn open_on_macos(
                 ..
             }) => add |= bit,
             Some(_) if *purpose == Use::Remove => {
-                // Allowed on the entry alone, and not for all of the directory.
-                let (entry, node) = match &judgement.entry {
-                    Some((entry, node)) => (entry.as_path(), node),
-                    None => (path, node),
-                };
-                let words = vec![Right::Delete.word(false)];
-                let is_denied = is_denied && entry == path;
-                remedies.push(add_ace(entry, node, subject, words, is_denied));
+                remedies.push(allow_removal((path, node), subject, is_denied, judgement));
             }
             Some(_) => {
                 words.push(right.word(node.is_directory()));

@@ -196,7 +196,7 @@ impl Tree {
         if random.one_in(8) {
             path.push("");
         }
-        if cfg!(target_os = "macos") && walks_through_a_file(&path) {
+        if cfg!(target_os = "macos") && (walks_through_a_file(&path) || ends_in_two_links(&path)) {
             return self.random_path(random, is_new);
         }
         path
@@ -316,6 +316,13 @@ fn walks_through_a_file(path: &Path) -> bool {
     slashes
         .map(|end| Path::new(OsStr::from_bytes(&bytes[..end])))
         .any(|before| before.metadata().is_ok_and(|found| !found.is_dir()))
+}
+
+/// Whether a slash follows a link to a link. macOS 26 and 27 differ there.
+fn ends_in_two_links(path: &Path) -> bool {
+    let (parent, name) = split(path);
+    let target = parent.join(name).read_link();
+    ends_in_slash(path) && target.is_ok_and(|target| parent.join(target).is_symlink())
 }
 
 fn ends_in_slash(path: &Path) -> bool {

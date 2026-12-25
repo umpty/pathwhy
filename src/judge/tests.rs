@@ -488,7 +488,7 @@ fn macos_makes_and_deletes_what_is_behind_a_link_with_a_slash() {
     let judgement = machine.judge(&bob(), Action::Create, "/srv/link/");
     assert_eq!(blockers(&judgement), [("exists", "/srv/box/empty")]);
     let judgement = machine.judge(&bob(), Action::Delete, "/srv/loop/");
-    assert_eq!(blockers(&judgement), [("too-many-symlinks", "/srv/loop")]);
+    assert_eq!(judgement.doubts, [Doubt::LinkToLink("/srv/loop".into())]);
     machine.platform = LINUX;
     let judgement = machine.judge(&bob(), Action::Delete, "/srv/link/");
     assert_eq!(blockers(&judgement), [("not-a-directory", "/srv/link")]);
