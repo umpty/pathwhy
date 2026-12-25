@@ -25,10 +25,14 @@ denied    jellyfin cannot read /srv/media/films/dune.mkv
 because   entering /srv/media takes x. jellyfin is neither its owner ann nor in its group media, and others have ---
 and       reading /srv/media/films/dune.mkv takes r. jellyfin is neither its owner ann nor in its group media, and others have ---
 fix       setfacl -m u:jellyfin:--x /srv/media
+            jellyfin can then use what is open in it
           setfacl -m u:jellyfin:r-- /srv/media/films/dune.mkv
+            jellyfin can then read it
 ```
 
 The first reason is the one that decides. The later ones would refuse next. Nothing is changed: the fix is yours to run. It gives the missing right to this one user and to nobody else. Where the system has no such change, as with a read-only mount, the output says who else gains, or gives advice in place of a command.
+
+Below each command is everything that it opens. To delete one file on Linux, for example, somebody has to be able to remove and replace everything in its directory. A private key is never opened to others, because `ssh` refuses it from then on, and there is a warning when a command gives a home directory a mode that `sshd` refuses.
 
 Without `--user` the question is about yourself. More examples:
 

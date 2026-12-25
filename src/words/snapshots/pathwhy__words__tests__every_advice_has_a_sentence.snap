@@ -12,6 +12,7 @@ none: /srv/m cannot be written
 none: /srv/f is in a snapshot. Change the original of it
 end that first: swapoff /srv/f
 none: put a new file in the place of /srv/f
+none: /srv/f is a private key, and ssh refuses one that others may read. Use it as ann, or give bob another key
 change InaccessiblePaths in the unit of bob. Opening /srv/m to bob does not help
 add ReadWritePaths=/srv/f to app.service, when it is one of its settings that forbids this
 start bob with /srv/m mounted for writing

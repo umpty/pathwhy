@@ -59,6 +59,19 @@ pub fn find_group(group: &str) -> Result<u32, Unknown> {
         .ok_or_else(|| Unknown::Group(group.to_owned()))
 }
 
+/// The home of the account with this number.
+fn home(uid: u32) -> Option<String> {
+    let number = uid.to_string();
+    field(USERS, 2, &number, 5).or_else(|| {
+        let (record, place) = if cfg!(target_os = "macos") {
+            (answer("id", &["-P", &number]), 8)
+        } else {
+            (answer("getent", &["passwd", &number]), 5)
+        };
+        find_field(&record?, 2, &number, place)
+    })
+}
+
 /// The groups of the account with this number, or none when there is no account.
 pub fn groups_of_user(uid: u32) -> Vec<u32> {
     if cfg!(target_os = "macos") {
@@ -201,11 +214,16 @@ impl Known {
         }
     }
 
-    fn name(&self, id: u32, file: &str, ask: fn(u32) -> Option<String>) -> Option<String> {
+    fn find(
+        &self,
+        id: u32,
+        (file, wanted): (&str, usize),
+        ask: fn(u32) -> Option<String>,
+    ) -> Option<String> {
         match &self.root {
             Some(root) => {
                 let text = read_foreign(&root.join(&file[1..]))?;
-                find_field(&text, 2, &id.to_string(), 0)
+                find_field(&text, 2, &id.to_string(), wanted)
             }
             None => ask(id),
         }
@@ -218,7 +236,7 @@ impl Names for Known {
         users
             .entry(uid)
             .or_insert_with(|| {
-                self.name(uid, USERS, user_name)
+                self.find(uid, (USERS, 0), user_name)
                     .or_else(|| (uid == 0).then(|| "root".to_owned()))
             })
             .clone()
@@ -228,8 +246,17 @@ impl Names for Known {
         let mut groups = self.groups.borrow_mut();
         groups
             .entry(gid)
-            .or_insert_with(|| self.name(gid, GROUPS, group_name))
+            .or_insert_with(|| self.find(gid, (GROUPS, 0), group_name))
             .clone()
+    }
+
+    fn home(&self, uid: u32) -> Option<PathBuf> {
+        let home = PathBuf::from(self.find(uid, (USERS, 5), home)?);
+        if self.root.is_some() {
+            return Some(home);
+        }
+        // The path of the file that is asked about holds no link either.
+        Some(home.canonicalize().unwrap_or(home))
     }
 }
 
@@ -246,6 +273,14 @@ mod tests {
         assert_eq!(find_field(PASSWD, 2, "1000", 0).as_deref(), Some("ann"));
         assert_eq!(find_field(PASSWD, 0, "bob", 2), None);
         assert_eq!(memberships(GROUP, "ann").collect::<Vec<_>>(), [60]);
+    }
+
+    #[test]
+    fn finds_the_home_of_an_account() {
+        let known = Known::new(None);
+        let home = known.home(0).unwrap();
+        assert!(home.is_absolute() && home.is_dir(), "{home:?}");
+        assert_eq!(known.home(3_999_999_999), None);
     }
 
     #[test]

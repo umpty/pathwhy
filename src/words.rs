@@ -1,14 +1,16 @@
 //! The sentences and commands that a judgement is told in.
 
 use std::ffi::OsString;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+
+mod effects;
 
 use crate::acl::{PosixEntry, Tag, Who};
 use crate::fix::{Advice, Change, Holder};
 use crate::judge::{Action, Blocker, Judgement, Note, Platform, Step, Verdict};
 use crate::node::{Enforcement, Kind, Mount, Node};
 use crate::perm::Perm;
-use crate::quote::{escape, shell};
+use crate::quote::{escape, printable, shell};
 use crate::rule::{Answer, Basis, Class, Doubt, Rule, Use};
 use crate::subject::{Origin, Subject};
 
@@ -16,6 +18,10 @@ use crate::subject::{Origin, Subject};
 pub trait Names {
     fn user(&self, uid: u32) -> Option<String>;
     fn group(&self, gid: u32) -> Option<String>;
+    /// The home of a user.
+    fn home(&self, _uid: u32) -> Option<PathBuf> {
+        None
+    }
 }
 
 /// Everything the sentences refer to.
@@ -330,7 +336,7 @@ impl<N: Names> Words<'_, N> {
                 format!("you may not look at {}. Try again as root", escape(path))
             }
             Doubt::Failed { path, message } => {
-                format!("cannot look at {}: {}", escape(path), escape(message))
+                format!("cannot look at {}: {}", escape(path), printable(message))
             }
             Doubt::MaybeScript(path) => format!(
                 "you may not read {}, and if it is a script, its interpreter has a say",
@@ -403,6 +409,13 @@ impl<N: Names> Words<'_, N> {
                 escape(unit)
             ),
             Advice::EndSwap(path) => format!("end that first: swapoff {}", shell(path)),
+            Advice::PrivateKey { path, owner } => format!(
+                "none: {} is a private key, and ssh refuses one that others may read. Use it as \
+                 {}, or give {} another key",
+                escape(path),
+                self.user(*owner),
+                self.user(self.subject.uid)
+            ),
             Advice::Replace(path) => {
                 format!("none: put a new file in the place of {}", escape(path))
             }
@@ -453,7 +466,9 @@ impl<N: Names> Words<'_, N> {
             command
         };
         Some(match change {
-            Change::Mode { path, holder, add } => {
+            Change::Mode {
+                path, holder, add, ..
+            } => {
                 let class = match holder {
                     Holder::Owner | Holder::AnyExecute => 'u',
                     Holder::Group(_) => 'g',

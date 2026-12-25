@@ -28,6 +28,24 @@ fn told(machine: &Machine, subject: &Subject, action: Action, path: &str) -> Vec
         .collect()
 }
 
+/// What the changes open, and what they can break.
+fn opened(machine: &Machine, subject: &Subject, action: Action, path: &str) -> Vec<String> {
+    let words = Words {
+        names: machine,
+        subject,
+        platform: machine.platform,
+        root: machine.root(),
+    };
+    let mut lines = Vec::new();
+    for remedy in machine.remedies(subject, action, path) {
+        if let Remedy::Change(change) = remedy {
+            lines.extend(words.opens(&change));
+            lines.extend(words.warning(&change));
+        }
+    }
+    lines
+}
+
 fn bob() -> Subject {
     user(BOB, &[OPS])
 }
@@ -264,6 +282,166 @@ fn what_no_permission_opens_gets_none() {
         ask(Action::Write, "/srv/swap"),
         ["end that first: swapoff /srv/swap"]
     );
+}
+
+#[test]
+fn every_change_says_how_much_it_opens() {
+    let mut machine = Machine::new(LINUX);
+    machine.directory("/srv/a", 0o750, ANN, DEV);
+    machine.directory("/srv/a/box", 0o755, ANN, DEV);
+    machine.file("/srv/a/box/f", 0o640, ANN, DEV);
+    let ask = |machine: &Machine, action, path| opened(machine, &bob(), action, path);
+    let everything = "bob can then make, rename, remove and replace everything in it";
+    assert_eq!(
+        ask(&machine, Action::Delete, "/srv/a/box/f"),
+        ["bob can then use what is open in it", everything]
+    );
+    assert_eq!(
+        ask(&machine, Action::Write, "/srv/a/box/f")[1],
+        "bob can then change it"
+    );
+    machine.directory("/srv/closed", 0o700, ANN, DEV);
+    assert_eq!(
+        ask(&machine, Action::Create, "/srv/closed/new"),
+        [everything]
+    );
+    machine.directory("/srv/tmp", 0o1754, ANN, DEV);
+    assert_eq!(
+        ask(&machine, Action::Create, "/srv/tmp/new"),
+        [
+            "bob can then use what is open in it and make files in it, and rename and remove \
+             their own"
+        ]
+    );
+    machine.directory("/srv/own", 0o1077, BOB, DEV);
+    assert_eq!(
+        ask(&machine, Action::Read, "/srv/own"),
+        ["bob can then list the names in it"]
+    );
+    machine.file("/srv/plain", 0o600, ANN, OPS).list = AccessList::Unsupported;
+    assert_eq!(
+        ask(&machine, Action::Read, "/srv/plain")[0],
+        "everybody in group ops can then read it"
+    );
+    machine.file("/srv/log", 0o666, ANN, DEV).flags.append_only = Some("-a");
+    machine.mount("/srv", |mount| mount.is_read_only = true);
+    assert_eq!(
+        ask(&machine, Action::Write, "/srv/log"),
+        [
+            "whoever the permissions let can then change what is on it",
+            "whoever its permissions let can then change it or remove it"
+        ]
+    );
+    machine = Machine::new(Platform::MacOs);
+    machine.directory("/srv/box", 0o755, ANN, DEV);
+    machine.file("/srv/box/f", 0o600, ANN, DEV);
+    for (action, path, power) in [
+        (Action::Read, "/srv/box/f", "read it"),
+        (Action::Write, "/srv/box/f", "change it"),
+        (Action::Create, "/srv/box/new", "make files in it"),
+        (Action::Create, "/srv/box/new/", "make directories in it"),
+        (Action::Delete, "/srv/box/f", "remove it"),
+    ] {
+        let lines = ask(&machine, action, path);
+        assert_eq!(lines, [format!("bob can then {power}")], "{action:?}");
+    }
+}
+
+#[test]
+fn a_change_that_other_programs_refuse_comes_with_a_warning() {
+    let mut machine = Machine::new(LINUX);
+    let list = vec![
+        entry(Tag::Owner, 6),
+        entry(Tag::User(1003), 2),
+        entry(Tag::OwningGroup, 4),
+        entry(Tag::Mask, 4),
+        entry(Tag::Other, 0),
+    ];
+    machine.directory("/home", 0o755, 0, 0);
+    machine.directory("/home/ann", 0o755, ANN, DEV);
+    machine.directory("/home/ann/.ssh", 0o755, ANN, DEV);
+    machine.file("/home/ann/.ssh/authorized_keys", 0o644, ANN, DEV);
+    machine.directory("/home/ann/box", 0o755, ANN, DEV);
+    machine.file("/home/ann/closed", 0o600, ANN, DEV);
+    machine.file("/home/ann/open", 0o640, ANN, DEV);
+    machine.file("/home/ann/masked", 0o640, ANN, DEV).list = AccessList::Posix(list);
+    let ask = |action, path: &str| {
+        let lines = opened(&machine, &bob(), action, &format!("/home/ann{path}"));
+        lines.into_iter().find(|line| !line.starts_with("bob can"))
+    };
+    let ssh = |path| {
+        format!(
+            "/home/ann{path} then has write permission for its group, and sshd can refuse the keys \
+             of ann"
+        )
+    };
+    assert_eq!(ask(Action::Create, "/new"), Some(ssh("")));
+    assert_eq!(ask(Action::Create, "/.ssh/new"), Some(ssh("/.ssh")));
+    let keys = "/.ssh/authorized_keys";
+    assert_eq!(ask(Action::Write, keys), Some(ssh(keys)));
+    assert_eq!(ask(Action::Create, "/box/new"), None);
+    assert_eq!(ask(Action::Read, "/open"), None);
+    assert_eq!(ask(Action::Write, "/masked"), None);
+    let private = ask(Action::Read, "/closed").unwrap();
+    assert!(private.contains("wants it private"), "{private}");
+}
+
+#[test]
+fn a_private_key_is_never_opened_to_others() {
+    // Put together here, so that no scanner takes the test for a leak.
+    let header = |kind: &str| format!("-----BEGIN {kind} KEY-----\n");
+    let key = format!("comment\n{}x\n", header("OPENSSH PRIVATE"));
+    let public = header("PUBLIC");
+    let text = format!("it starts with {}", header("PRIVATE"));
+    let mut machine = Machine::new(LINUX);
+    machine.directory("/srv/.ssh", 0o700, ANN, DEV);
+    for (path, contents) in [
+        ("/srv/.ssh/work", key.as_str()),
+        ("/srv/putty", "PuTTY-User-Key-File-3: ssh-ed25519\n"),
+        ("/srv/public", &public),
+        ("/srv/text", &text),
+    ] {
+        machine.file(path, 0o600, ANN, DEV);
+        machine.fill(path, contents.as_bytes());
+    }
+    machine.file("/srv/own", 0o077, BOB, DEV);
+    machine.fill("/srv/own", key.as_bytes());
+    let refusal = |path: &str| {
+        format!(
+            "none: {path} is a private key, and ssh refuses one that others may read. Use it as \
+             ann, or give bob another key"
+        )
+    };
+    for platform in [LINUX, Platform::MacOs] {
+        machine.platform = platform;
+        for action in [Action::Read, Action::Write] {
+            for path in ["/srv/.ssh/work", "/srv/putty"] {
+                assert_eq!(told(&machine, &bob(), action, path), [refusal(path)]);
+            }
+            for path in ["/srv/public", "/srv/text", "/srv/own"] {
+                let told = told(&machine, &bob(), action, path);
+                assert!(!told[0].starts_with("none"), "{told:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_key_that_cannot_be_read_is_known_by_its_name() {
+    for (path, expected) in [
+        ("/home/ann/.ssh/id_ed25519", true),
+        ("/home/ann/.ssh/work", true),
+        ("/home/ann/.ssh/id_ed25519.pub", false),
+        ("/home/ann/.ssh/authorized_keys", false),
+        ("/home/ann/.ssh/known_hosts.old", false),
+        ("/home/ann/.ssh/config", false),
+        ("/etc/ssh/ssh_host_rsa_key", true),
+        ("/etc/ssl/private/site.key", true),
+        ("/srv/id_rsa", true),
+        ("/srv/monkey", false),
+    ] {
+        assert_eq!(is_name_of_key(Path::new(path)), expected, "{path}");
+    }
 }
 
 #[test]

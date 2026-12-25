@@ -195,3 +195,22 @@ fn a_directory_deeper_than_a_path_is_long_is_not_judged() {
         .unwrap();
     assert_eq!(output.status.code(), Some(3), "{output:?}");
 }
+
+#[test]
+fn a_shell_runs_the_fix_for_any_name() {
+    if is_root() {
+        return;
+    }
+    let place = Place::new();
+    for name in ["it's  a\nname %s\\", "\u{200b}hidden\u{61c}", "ends\n\n"] {
+        for shell in ["sh", "bash", "dash"] {
+            let file = place.file(name, 0);
+            let answer = json("read", &file, &[]);
+            let line = answer["fixes"][0]["shell"].as_str().unwrap();
+            if Command::new(shell).args(["-c", line]).status().is_ok() {
+                assert_eq!(code("read", &file), ALLOWED, "{shell} {line}");
+            }
+            fs::remove_file(&file).unwrap();
+        }
+    }
+}

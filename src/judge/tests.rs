@@ -659,6 +659,11 @@ fn a_control_group_can_refuse_all_but_the_common_devices() {
     let ask = |subject: &Subject| verdict_of(&machine, subject, Action::Write, "/srv/fuse");
     assert_eq!(ask(&bob()), Verdict::Unknown);
     assert_eq!(ask(&caller()), Verdict::Allowed);
+    // The control group that refuses is that of the caller.
+    machine.kernel = Some(Err(Code::EPERM));
+    let ask = |subject: &Subject| verdict_of(&machine, subject, Action::Write, "/srv/fuse");
+    assert_eq!(ask(&bob()), Verdict::Unknown);
+    assert_eq!(ask(&caller()), Verdict::Denied);
 }
 
 #[test]

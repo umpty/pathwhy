@@ -154,13 +154,15 @@ impl Machine {
 
     pub(crate) fn remedies(&self, subject: &Subject, action: Action, path: &str) -> Vec<Remedy> {
         let judgement = self.judge(subject, action, path);
-        remedies(&judgement, subject, self.platform, self.root.is_some())
+        remedies(self, &judgement, subject)
     }
 
     /// Does what the command of the change would do.
     pub(crate) fn apply(&mut self, change: &Change) {
         match change {
-            Change::Mode { path, holder, add } => {
+            Change::Mode {
+                path, holder, add, ..
+            } => {
                 let shift = match holder {
                     Holder::Owner | Holder::AnyExecute => 6,
                     Holder::Group(_) => 3,
@@ -275,6 +277,10 @@ impl Names for Machine {
             _ => return None,
         };
         Some(name.to_owned())
+    }
+
+    fn home(&self, uid: u32) -> Option<PathBuf> {
+        self.user(uid).map(|name| Path::new("/home").join(name))
     }
 }
 

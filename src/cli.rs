@@ -44,8 +44,9 @@ With --json every line is one path:
   blockers  every rule that refuses, the one that decides first: path, rule,
             error and text
   fixes     the smallest changes, in this order: command as a list of words,
-            shell as a line for a shell, opens_to for others who gain, closes
-            when others in the access list lose something, or advice
+            shell as a line for sh, opens for everything that it allows, opens_to
+            for others who gain, closes when others in the access list lose
+            something, warning for what it can break, or advice
   unjudged  what could change the verdict and cannot be judged: what and text
   notes     what is good to know
   steps     every check on the way: path, kind, mode, uid, gid, allowed and text
@@ -194,7 +195,7 @@ impl From<io::Error> for Failure {
 
 impl From<account::Unknown> for Failure {
     fn from(error: account::Unknown) -> Self {
-        Self::Problem(crate::quote::escape(error.to_string()))
+        Self::Problem(crate::quote::printable(error.to_string()))
     }
 }
 

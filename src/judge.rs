@@ -254,10 +254,10 @@ fn compare_with_kernel(
     judgement: &mut Judgement,
     (path, node, purpose): (PathBuf, Node, Use),
 ) {
+    let is_caller = subject.origin == Origin::Caller;
     match world.ask_kernel(subject, &path, purpose) {
         Some(Ok(())) if !matches!(purpose, Use::AddFile | Use::AddDirectory | Use::Remove) => {
             let before = judgement.doubts.len();
-            let is_caller = subject.origin == Origin::Caller;
             judgement
                 .doubts
                 .retain(|doubt| !is_settled(doubt, &path, is_caller));
@@ -265,12 +265,11 @@ fn compare_with_kernel(
                 judgement.notes.push(Note::KernelAgrees);
             }
         }
-        // Without a number for the new file it fails with another error than this one.
         Some(Err(_))
             if judgement
                 .doubts
                 .iter()
-                .any(|doubt| matches!(doubt, Doubt::MappedMount(_))) => {}
+                .any(|doubt| is_beside(doubt, is_caller)) => {}
         Some(Err(code)) => judgement.blockers.push(Blocker {
             path,
             node: Some(node),
@@ -278,6 +277,17 @@ fn compare_with_kernel(
             code,
         }),
         Some(Ok(())) | None => {}
+    }
+}
+
+/// Whether the kernel can refuse for a reason that is not that of the subject. Asked
+/// for somebody else, it applies the policy and the control group of the caller. And
+/// what has no number under a mount fails with another error than `access` gives.
+const fn is_beside(doubt: &Doubt, is_caller: bool) -> bool {
+    match doubt {
+        Doubt::MappedMount(_) => true,
+        Doubt::SecurityModule { .. } | Doubt::Device(_) => !is_caller,
+        _ => false,
     }
 }
 

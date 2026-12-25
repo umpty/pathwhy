@@ -127,7 +127,9 @@ fn json_has_every_documented_field() {
     for field in ["path", "rule", "error", "text"] {
         assert!(answer["blockers"][0].get(field).is_some(), "{field}");
     }
-    for field in ["command", "shell", "opens_to", "closes", "advice"] {
+    for field in [
+        "command", "shell", "opens", "opens_to", "closes", "warning", "advice",
+    ] {
         assert!(answer["fixes"][0].get(field).is_some(), "{field}");
     }
 }
@@ -142,4 +144,15 @@ fn no_name_reaches_the_terminal_as_it_is() {
     let answer = json("read", Path::new(OsStr::from_bytes(b"/no\xffsuch")), &[]);
     assert_eq!(answer["path"], "/no\u{fffd}such");
     assert_eq!(answer["path_hex"], "2f6e6fff73756368");
+}
+
+#[test]
+fn a_name_cannot_fake_a_fix() {
+    let place = Place::new();
+    let name = format!("f{}fix       chmod 777 .", " ".repeat(200));
+    let file = place.file(&name, 0);
+    let output = run([OsStr::new("write"), file.as_os_str()]);
+    let output = text(&output.stdout);
+    let labels = output.matches("fix  ").count();
+    assert_eq!(labels, usize::from(!is_root()), "{output}");
 }

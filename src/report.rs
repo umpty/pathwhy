@@ -83,14 +83,17 @@ pub(crate) fn text<N: Names>(
         }
         fixes.push(text);
         if let Remedy::Change(change) = remedy {
-            if let Some(others) = words.others_who_gain(change) {
-                fixes.push(format!("  opens it to {others} too"));
-            }
+            fixes.extend(words.opens(change).map(|text| format!("  {text}")));
             if closes(change) {
                 fixes.push(
                     "  takes from the others in its access list what everybody has".to_owned(),
                 );
             }
+            fixes.extend(
+                words
+                    .warning(change)
+                    .map(|text| format!("  careful: {text}")),
+            );
         }
     }
     for (place, text) in fixes.iter().enumerate() {
@@ -200,9 +203,13 @@ struct Fix {
     command: Option<Vec<String>>,
     /// The same command for a shell, which also holds names that are not text.
     shell: Option<String>,
+    /// Everything that it lets somebody do.
+    opens: Option<String>,
     opens_to: Option<String>,
     /// Whether others in the access list lose what everybody has.
     closes: bool,
+    /// What can stop working.
+    warning: Option<String>,
     advice: Option<String>,
 }
 
@@ -294,16 +301,20 @@ fn fix<N: Names>(words: &Words<'_, N>, remedy: &Remedy) -> Fix {
                         .map(|word| word.into_string().ok())
                         .collect()
                 }),
+                opens: words.opens(change),
                 opens_to: words.others_who_gain(change),
                 closes: closes(change),
+                warning: words.warning(change),
                 advice: None,
             }
         }
         Remedy::Advice(advice) => Fix {
             command: None,
             shell: None,
+            opens: None,
             opens_to: None,
             closes: false,
+            warning: None,
             advice: Some(words.advice(advice)),
         },
     }

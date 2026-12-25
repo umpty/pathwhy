@@ -33,7 +33,7 @@ Not one of them runs on macOS.
 ## What makes this one worth using
 
 1. **The answer is right.** It is compared with the kernel on hundreds of thousands of random questions, on both systems, with the error as well as the verdict, and there may not be one difference.
-2. **The fix opens nothing else.** Every command gives the missing right to the one user who asked. It keeps the rights that user had, and the mask of an access list is not widened for others. Where the system has no such change, the output says who else gains. The test runs the commands and checks everybody else.
+2. **The fix opens nothing else.** Every command gives the missing right to the one user who asked, and says all that comes with it. It keeps the rights that user had, and the mask of an access list is not widened for others. Where the system has no such change, the output says who else gains. The test runs the commands and checks everybody else.
 3. **It asks more.** Create and delete, a running process with its capabilities and its container, several paths at once, on Linux and macOS.
 4. **It says what it does not know** and does not guess.
 
@@ -76,8 +76,8 @@ Most of the time goes to `id`, which knows the groups of an account.
 | Input | Defended against |
 |---|---|
 | Arguments | Parsed into types first. A path is never handed to a shell. Longer paths than the kernel takes are refused as the kernel does |
-| File names | Any bytes. Control characters and characters that reorder text are escaped for people, exact in JSON, and quoted in a suggested command so that a shell reads the same bytes |
-| Files on the way | Looked at, never opened, except the start of a regular file that would be executed and the name of its loader, and the names in a directory that would be deleted. Opened without waiting, so a pipe that takes the place of a file cannot stop it |
+| File names | Any bytes. Control characters, characters that reorder text or that nobody sees, and wide gaps are escaped for people, and a name with a space is in quotes. JSON has them exact. In a suggested command every POSIX shell reads the same bytes |
+| Files on the way | Looked at, never opened, except the start of a regular file that would be executed and the name of its loader, the first 32 KiB of a file that a fix would open, to see a private key, and the names in a directory that would be deleted. Opened without waiting, so a pipe that takes the place of a file cannot stop it |
 | Symbolic links | Followed in the text of the path, at most as many as the kernel follows. Links of `/proc` are not followed |
 | Access lists, `/proc/<pid>/status`, `/proc/<pid>/mountinfo` | Another shape than the documented one is refused or left out. The parsers are tested with random input |
 | Users and groups | Asked from `id` and `getent`, or on macOS from `id`, `ps` and `dscacheutil`, with the name as one argument. A name that starts with a dash is refused |
@@ -90,6 +90,7 @@ Out of scope: a tree that changes between the answer and the command that the us
 - **Paths count from the root.** A process that stands in a directory can open `file` there although it could not get there again. That holds for this one process and explains nothing, so a relative path is taken as the full one.
 - **All refusals and not only the first.** Opening the first directory only to meet the next refusal is the frustration this tool is for. The first one decides, the others are what would refuse next.
 - **An access list entry and not a group.** Adding a user to a group opens every file of that group. `chmod o+r` opens the file to everybody. An entry opens one file to one user. Where the file system has no lists there is advice and no command, except for the group a user is in already.
+- **A private key gets no command.** The mask of an access list shows as the bits of the group, and `ssh` refuses a key that has any. A key that cannot be read is known by its name.
 - **An empty mask.** Linux does not look at an access list when the group bits of the mode are all zero, and gives the users in it what everybody has. Every new entry ends that. The output says so, because those users then lose something.
 - **A denial that macOS forgets.** When somebody enters a directory whose mode lets everybody in, and no denial in its access list was met before the entry that allows it, the kernel remembers that the directory is open to all, and the denials that come later stop counting. So no entry is suggested that would make that happen. A list that has this order already is judged as it is written.
 - **The kernel as a second opinion.** For the caller, and for others when root asks, the kernel is asked with `access` as well. Its yes settles a doubt, except where `access` does not say what `open` does. Its no wins over everything.

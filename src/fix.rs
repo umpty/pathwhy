@@ -7,8 +7,8 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use crate::acl::{AccessList, PosixEntry, Right, Tag};
-use crate::judge::{Judgement, Platform};
-use crate::node::{Mount, Node};
+use crate::judge::{Judgement, Platform, World};
+use crate::node::{Kind, Mount, Node};
 use crate::perm::Perm;
 use crate::rule::{Basis, Rule, Use};
 use crate::rules::linux;
@@ -39,6 +39,7 @@ pub enum Change {
     /// Adds bits to the mode.
     Mode {
         path: PathBuf,
+        node: Rc<Node>,
         holder: Holder,
         add: Perm,
     },
@@ -46,6 +47,9 @@ pub enum Change {
     /// others keep everybody else at what they have.
     Entries {
         path: PathBuf,
+        node: Rc<Node>,
+        /// What the user gains.
+        add: Perm,
         entries: Vec<PosixEntry>,
         /// The mask is empty, so the entries do not count and their holders have what
         /// others have. That ends with a mask that is not.
@@ -109,6 +113,11 @@ pub enum Advice {
     MountForProcess(Rc<Mount>),
     /// It is used for swap until somebody ends that.
     EndSwap(PathBuf),
+    /// `ssh` refuses a private key as soon as its mode has a bit for others.
+    PrivateKey {
+        path: PathBuf,
+        owner: u32,
+    },
     /// Only a new file with other contents can take its place.
     Replace(PathBuf),
     /// The same file has to be opened through another mount, that is not read only.
@@ -148,13 +157,10 @@ impl Advice {
 }
 
 /// The remedies for everything that refuses, in the order to carry them out.
-/// `is_elsewhere` is for a process with mounts of its own.
-pub fn remedies(
-    judgement: &Judgement,
-    subject: &Subject,
-    platform: Platform,
-    is_elsewhere: bool,
-) -> Vec<Remedy> {
+pub fn remedies(world: &impl World, judgement: &Judgement, subject: &Subject) -> Vec<Remedy> {
+    let platform = world.platform();
+    // A process with a root of its own can have mounts of its own.
+    let is_elsewhere = world.root().is_some();
     let mut mounts: Vec<Remedy> = Vec::new();
     let mut restored: Vec<Remedy> = Vec::new();
     let mut changes: Vec<Remedy> = Vec::new();
@@ -170,6 +176,14 @@ pub fn remedies(
                 seen.push(path);
                 if node.is_frozen {
                     changes.push(Remedy::Advice(Advice::Snapshot(path.clone())));
+                    continue;
+                }
+                if node.is_owned_by(subject.uid) != Some(true) && is_private_key(world, path, node)
+                {
+                    changes.push(Remedy::Advice(Advice::PrivateKey {
+                        path: path.clone(),
+                        owner: node.uid,
+                    }));
                     continue;
                 }
                 let opened = open(path, node, subject, platform, judgement);
@@ -241,6 +255,41 @@ pub fn remedies(
         remedies.dedup();
     }
     remedies
+}
+
+/// Whether a file holds a private key, or has the name of one when it cannot be read.
+fn is_private_key(world: &impl World, path: &Path, node: &Node) -> bool {
+    const LONGEST: usize = 32 * 1024;
+    if node.kind != Kind::File {
+        return false;
+    }
+    let is_start = |line: &[u8]| {
+        let line = line.trim_ascii();
+        line.starts_with(b"-----BEGIN ") && line.ends_with(b"PRIVATE KEY-----")
+            || line.starts_with(b"PuTTY-User-Key-File-")
+    };
+    match world.read(path, 0, LONGEST) {
+        Ok(text) => text.split(|byte| *byte == b'\n').any(is_start),
+        Err(_) => is_name_of_key(path),
+    }
+}
+
+fn is_name_of_key(path: &Path) -> bool {
+    const OTHERS: [&str; 5] = [
+        "authorized_keys",
+        "known_hosts",
+        "config",
+        "environment",
+        "rc",
+    ];
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let has_end = |ends: &[&str]| ends.iter().any(|end| name.ends_with(end));
+    let is_in_ssh = path.parent().is_some_and(|parent| parent.ends_with(".ssh"));
+    if is_in_ssh {
+        !has_end(&[".pub"]) && !OTHERS.iter().any(|other| name.starts_with(other))
+    } else {
+        name.starts_with("id_") && !has_end(&[".pub"]) || has_end(&["_key", ".key", ".ppk"])
+    }
 }
 
 const fn is_change(remedy: &Remedy) -> bool {
@@ -377,6 +426,7 @@ fn open_on_linux(
     let mode = |holder, has: Perm| {
         Remedy::Change(Change::Mode {
             path: path.to_owned(),
+            node: Rc::new(node.clone()),
             holder,
             add: missing & !has,
         })
@@ -394,6 +444,8 @@ fn open_on_linux(
     let perm = linux::rights(node, subject) | missing;
     Remedy::Change(Change::Entries {
         path: path.to_owned(),
+        node: Rc::new(node.clone()),
+        add: missing,
         entries: with_entry(entries, subject.uid, perm),
         ends_empty_mask: !entries.is_empty() && node.group_has().is_empty(),
     })
@@ -404,6 +456,7 @@ fn open_without_list(path: &Path, node: &Node, subject: &Subject, missing: Perm)
     if subject.is_in(node.gid) {
         Remedy::Change(Change::Mode {
             path: path.to_owned(),
+            node: Rc::new(node.clone()),
             holder: Holder::Group(node.gid),
             add: missing & !node.group_has(),
         })

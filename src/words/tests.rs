@@ -297,6 +297,10 @@ fn every_advice_has_a_sentence() {
             Advice::Snapshot(path()),
             Advice::EndSwap(path()),
             Advice::Replace(path()),
+            Advice::PrivateKey {
+                path: path(),
+                owner: ANN,
+            },
             Advice::UnitSetting(mount("tmpfs")),
             Advice::LetUnitWrite {
                 path: path(),
@@ -328,6 +332,7 @@ fn tells_who_else_gains() {
     };
     let mode = |holder| Change::Mode {
         path: "/srv/f".into(),
+        node: Rc::new(node(Kind::File, 0o600, ANN, DEV)),
         holder,
         add: Perm::X,
     };
