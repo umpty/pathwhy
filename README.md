@@ -4,8 +4,6 @@
 
 Explains why a user or process can or cannot read, write, execute, create or delete a path.
 
-Not released yet.
-
 ## Install and update
 
 ```sh
