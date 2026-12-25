@@ -74,9 +74,15 @@ fn main() -> ExitCode {
         .expect("the directory can be written");
     let base = base.path().canonicalize().expect("the directory is there");
     tree::open_to_everybody(&base);
+    let program = base.join("worker");
+    std::fs::copy(
+        std::env::current_exe().expect("this program has a path"),
+        &program,
+    )
+    .expect("there is space");
     let mut workers: Vec<Worker> = worker::identities()
         .into_iter()
-        .map(Worker::start)
+        .map(|identity| Worker::start(identity, &program))
         .collect();
     let mut tally = Tally::default();
     for number in 0..options.trees {

@@ -78,6 +78,13 @@ pub enum Advice {
     /// Owner and mode come from the options of the mount.
     MountOptions(Rc<Mount>),
     NeverWritten(Rc<Mount>),
+    /// Only who starts the process can mount this for writing.
+    MountForProcess(Rc<Mount>),
+    /// The same file has to be opened through another mount, that is not read only.
+    OpenElsewhere {
+        path: PathBuf,
+        mount: Rc<Mount>,
+    },
     /// Execute it from another file system.
     ExecuteElsewhere(Rc<Mount>),
     /// Mount it so that others may use it.
@@ -99,12 +106,21 @@ pub enum Remedy {
 impl Advice {
     /// Whether nothing else helps as long as this is not followed.
     const fn is_whole(&self) -> bool {
-        !matches!(self, Self::AvoidLink(_))
+        !matches!(
+            self,
+            Self::AvoidLink(_) | Self::MountForProcess(_) | Self::OpenElsewhere { .. }
+        )
     }
 }
 
 /// The remedies for everything that refuses, in the order to carry them out.
-pub fn remedies(judgement: &Judgement, subject: &Subject, platform: Platform) -> Vec<Remedy> {
+/// `is_elsewhere` is for a process with mounts of its own.
+pub fn remedies(
+    judgement: &Judgement,
+    subject: &Subject,
+    platform: Platform,
+    is_elsewhere: bool,
+) -> Vec<Remedy> {
     let mut mounts: Vec<Remedy> = Vec::new();
     let mut restored: Vec<Remedy> = Vec::new();
     let mut changes: Vec<Remedy> = Vec::new();
@@ -119,7 +135,13 @@ pub fn remedies(judgement: &Judgement, subject: &Subject, platform: Platform) ->
                 }
                 seen.push(path);
                 let opened = open(path, node, subject, platform, judgement);
-                if opened.iter().any(is_change) {
+                let is_read_only = node.mount.is_read_only || node.mount.is_read_only_everywhere;
+                if is_elsewhere && is_read_only {
+                    changes.push(Remedy::Advice(Advice::OpenElsewhere {
+                        path: path.clone(),
+                        mount: Rc::clone(&node.mount),
+                    }));
+                } else if opened.iter().any(is_change) {
                     if let Some((before, after)) = around_mount(node, platform, judgement)
                         && !mounts.contains(&before)
                     {
@@ -138,7 +160,11 @@ pub fn remedies(judgement: &Judgement, subject: &Subject, platform: Platform) ->
             Rule::Immutable { cleared_by } | Rule::AppendOnly { cleared_by } => {
                 changes.insert(0, clear(path, cleared_by, platform, false));
             }
-            Rule::ReadOnly(mount) => mounts.push(remount(mount, platform, false)),
+            Rule::ReadOnly(mount) => mounts.push(if is_elsewhere {
+                Remedy::Advice(Advice::MountForProcess(Rc::clone(mount)))
+            } else {
+                remount(mount, platform, false)
+            }),
             Rule::NoExec(mount) => {
                 changes.push(Remedy::Advice(Advice::ExecuteElsewhere(Rc::clone(mount))));
             }

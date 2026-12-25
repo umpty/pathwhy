@@ -116,17 +116,17 @@ pub(crate) struct Worker {
 }
 
 impl Worker {
-    pub(crate) fn start(identity: Identity) -> Self {
-        let own = std::env::current_exe().expect("this program has a path");
+    /// Starts `program`, a copy of this one that every user can reach.
+    pub(crate) fn start(identity: Identity, program: &Path) -> Self {
         let mut command = if cfg!(target_os = "macos") {
             let mut command = Command::new(&identity.become_it[0]);
             command
                 .args(&identity.become_it[1..])
-                .arg(own)
+                .arg(program)
                 .arg("--worker");
             command
         } else {
-            let mut command = Command::new(own);
+            let mut command = Command::new(program);
             command.arg("--worker").args(&identity.become_it);
             command
         };

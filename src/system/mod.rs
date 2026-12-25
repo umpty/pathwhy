@@ -95,6 +95,20 @@ fn is_empty(path: &Path) -> Result<bool, Unseen> {
     Ok(true)
 }
 
+/// The text of a file that somebody else may have put there: only a regular file,
+/// and only up to a size that no list of accounts has.
+pub(crate) fn read_foreign(path: &Path) -> Option<String> {
+    const LONGEST: u64 = 16 * 1024 * 1024;
+    let file = open(path, OFlags::empty()).ok()?;
+    let found = file.metadata().ok()?;
+    if !found.is_file() || found.len() > LONGEST {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    file.take(LONGEST).read_to_end(&mut bytes).ok()?;
+    Some(String::from_utf8_lossy(&bytes).into_owned())
+}
+
 fn beginning(path: &Path) -> Result<Vec<u8>, Unseen> {
     let file = open(path, OFlags::empty())?;
     let mut beginning = Vec::new();

@@ -23,6 +23,9 @@ pub(crate) struct Words<'a, N> {
     pub(crate) names: &'a N,
     pub(crate) subject: &'a Subject,
     pub(crate) platform: Platform,
+    /// Where the paths start, when that is not the root of the caller. Then the
+    /// names of the accounts are others too.
+    pub(crate) root: Option<&'a Path>,
 }
 
 impl<N: Names> Words<'_, N> {
@@ -307,6 +310,17 @@ impl<N: Names> Words<'_, N> {
             Advice::NeverWritten(mount) => {
                 format!("none: {} cannot be written", point(mount))
             }
+            Advice::MountForProcess(mount) => format!(
+                "start {} with {} mounted for writing",
+                self.subject(),
+                point(mount)
+            ),
+            Advice::OpenElsewhere { path, mount } => format!(
+                "open {} to {} from where {} can be written",
+                escape(path),
+                self.user(self.subject.uid),
+                point(mount)
+            ),
             Advice::ExecuteElsewhere(mount) => {
                 format!("copy it out of {} and execute that", point(mount))
             }
@@ -336,7 +350,10 @@ impl<N: Names> Words<'_, N> {
     pub(crate) fn command(&self, change: &Change) -> Option<Vec<OsString>> {
         let words = |words: &[&str], path: &Path| {
             let mut command: Vec<OsString> = words.iter().map(OsString::from).collect();
-            command.push(path.into());
+            command.push(match self.root {
+                Some(root) => root.join(path.strip_prefix("/").unwrap_or(path)).into(),
+                None => path.into(),
+            });
             command
         };
         Some(match change {
@@ -422,11 +439,24 @@ impl<N: Names> Words<'_, N> {
         }
     }
 
+    /// The name, unless `setfacl` could read it as something else.
+    fn id(&self, number: u32, name: fn(&N, u32) -> Option<String>) -> String {
+        let is_plain = |name: &String| {
+            name.starts_with(|first: char| first.is_ascii_alphabetic() || first == '_')
+                && name
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || b"_-.".contains(&byte))
+        };
+        name(self.names, number)
+            .filter(|name| self.root.is_none() && is_plain(name))
+            .unwrap_or_else(|| number.to_string())
+    }
+
     fn posix(&self, entry: PosixEntry) -> String {
         let has = entry.perm;
         match entry.tag {
-            Tag::User(uid) => format!("u:{}:{has}", id(uid, self.names.user(uid))),
-            Tag::Group(gid) => format!("g:{}:{has}", id(gid, self.names.group(gid))),
+            Tag::User(uid) => format!("u:{}:{has}", self.id(uid, N::user)),
+            Tag::Group(gid) => format!("g:{}:{has}", self.id(gid, N::group)),
             Tag::Owner => format!("u::{has}"),
             Tag::OwningGroup => format!("g::{has}"),
             Tag::Mask => format!("m::{has}"),
@@ -483,17 +513,6 @@ fn set_again(cleared_by: &str) -> String {
             .collect::<Vec<_>>()
             .join(","),
     }
-}
-
-/// The name, unless `setfacl` could read it as something else.
-fn id(number: u32, name: Option<String>) -> String {
-    let is_plain = |name: &String| {
-        name.starts_with(|first: char| first.is_ascii_alphabetic() || first == '_')
-            && name
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || b"_-.".contains(&byte))
-    };
-    name.filter(is_plain).unwrap_or_else(|| number.to_string())
 }
 
 fn point(mount: &Mount) -> String {

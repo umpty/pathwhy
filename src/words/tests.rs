@@ -2,6 +2,7 @@ use std::rc::Rc;
 
 use super::*;
 use crate::acl::Ace;
+use crate::judge::World;
 use crate::perm::Perm;
 use crate::sample::{ANN, BOB, DEV, LINUX, Machine, OPS, RW, node, root, user};
 use crate::subject::Capability;
@@ -27,6 +28,7 @@ fn every_rule_has_a_sentence() {
         names: &machine,
         subject: &user(BOB, &[OPS]),
         platform: LINUX,
+        root: machine.root(),
     };
     let rules = [
         Rule::NoExecuteBit,
@@ -146,6 +148,7 @@ fn every_permission_has_a_sentence() {
             names: &machine,
             subject: &subject,
             platform,
+            root: machine.root(),
         };
         let step = Step {
             path: "/srv/f".into(),
@@ -169,6 +172,7 @@ fn every_doubt_and_every_note_has_a_sentence() {
         names: &machine,
         subject: &subject,
         platform: LINUX,
+        root: machine.root(),
     };
     let path = || "/srv/f".into();
     let own = Mount {
@@ -231,6 +235,7 @@ fn every_advice_has_a_sentence() {
             names: &machine,
             subject: &subject,
             platform: LINUX,
+            root: machine.root(),
         };
         lines.push(words.advice(&Advice::NewSession {
             groups: vec![DEV, OPS],
@@ -240,6 +245,7 @@ fn every_advice_has_a_sentence() {
         names: &machine,
         subject: &subject,
         platform: LINUX,
+        root: machine.root(),
     };
     let path = || "/srv/f".into();
     lines.extend(
@@ -254,6 +260,11 @@ fn every_advice_has_a_sentence() {
             },
             Advice::MountOptions(mount("vfat")),
             Advice::NeverWritten(mount("squashfs")),
+            Advice::MountForProcess(mount("ext4")),
+            Advice::OpenElsewhere {
+                path: path(),
+                mount: mount("ext4"),
+            },
             Advice::ExecuteElsewhere(mount("ext4")),
             Advice::AllowOthers(mount("fuse.sshfs")),
             Advice::AvoidLink(path()),
@@ -271,6 +282,7 @@ fn tells_who_else_gains() {
         names: &machine,
         subject: &user(BOB, &[OPS]),
         platform: LINUX,
+        root: machine.root(),
     };
     let mode = |class| Change::Mode {
         path: "/srv/f".into(),

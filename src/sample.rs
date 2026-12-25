@@ -31,6 +31,7 @@ pub(crate) struct Machine {
     beginnings: BTreeMap<PathBuf, Vec<u8>>,
     unseen: BTreeMap<PathBuf, Unseen>,
     pub(crate) kernel: Option<bool>,
+    pub(crate) root: Option<PathBuf>,
 }
 
 pub(crate) fn node(kind: Kind, mode: u32, uid: u32, gid: u32) -> Node {
@@ -76,6 +77,7 @@ impl Machine {
             beginnings: BTreeMap::new(),
             unseen: BTreeMap::new(),
             kernel: None,
+            root: None,
         };
         machine.directory("/", 0o755, 0, 0);
         machine.directory("/srv", 0o755, 0, 0);
@@ -130,7 +132,7 @@ impl Machine {
 
     pub(crate) fn remedies(&self, subject: &Subject, action: Action, path: &str) -> Vec<Remedy> {
         let judgement = self.judge(subject, action, path);
-        remedies(&judgement, subject, self.platform)
+        remedies(&judgement, subject, self.platform, self.root.is_some())
     }
 
     /// Does what the command of the change would do.
@@ -208,6 +210,10 @@ impl World for Machine {
 
     fn kernel_allows(&self, _: &Path, _: Use) -> Option<bool> {
         self.kernel
+    }
+
+    fn root(&self) -> Option<&Path> {
+        self.root.as_deref()
     }
 }
 

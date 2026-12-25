@@ -96,6 +96,10 @@ pub trait World {
     /// What the kernel answers when the caller asks for itself, where that is a
     /// full answer to the question.
     fn kernel_allows(&self, path: &Path, purpose: Use) -> Option<bool>;
+    /// Where the paths start, when that is not the root of the caller.
+    fn root(&self) -> Option<&Path> {
+        None
+    }
     /// What else has a say about the file that is asked about.
     fn doubt_about(&self, _path: &Path, _node: &Node) -> Option<Doubt> {
         None

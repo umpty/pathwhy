@@ -1,7 +1,7 @@
 use proptest::prelude::*;
 
 use super::*;
-use crate::judge::{Action, Verdict};
+use crate::judge::{Action, Verdict, World};
 use crate::node::Flags;
 use crate::sample::{ANN, BOB, DEV, LINUX, Machine, OPS, root, user};
 use crate::words::Words;
@@ -12,6 +12,7 @@ fn told(machine: &Machine, subject: &Subject, action: Action, path: &str) -> Vec
         names: machine,
         subject,
         platform: machine.platform,
+        root: machine.root(),
     };
     machine
         .remedies(subject, action, path)
@@ -159,6 +160,25 @@ fn flags_and_mounts_are_lifted_and_put_back() {
     assert_eq!(
         told(&machine, &bob(), Action::Write, "/srv/m/log"),
         ["mount -o remount,rw /srv/m"]
+    );
+}
+
+#[test]
+fn a_process_with_files_of_its_own_gets_its_paths_and_numbers() {
+    let mut machine = Machine::new(LINUX);
+    machine.root = Some("/proc/812/root".into());
+    machine.file("/srv/f", 0o600, ANN, DEV);
+    assert_eq!(
+        told(&machine, &bob(), Action::Read, "/srv/f"),
+        ["setfacl -m u:1002:r-- /proc/812/root/srv/f"]
+    );
+    machine.mount("/srv", |mount| mount.is_read_only = true);
+    assert_eq!(
+        told(&machine, &bob(), Action::Write, "/srv/f"),
+        [
+            "start bob with /srv mounted for writing",
+            "open /srv/f to bob from where /srv can be written"
+        ]
     );
 }
 

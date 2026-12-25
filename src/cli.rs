@@ -212,18 +212,28 @@ fn answer(action: Action, question: &Question) -> Result<u8, Failure> {
         .collect::<Result<_, _>>()?;
     let system = System::new(question.pid);
     let surroundings = System::surroundings(&subject);
-    let names = Known::default();
+    let names = Known::new(system.root());
     let words = Words {
         names: &names,
         subject: &subject,
         platform: system.platform(),
+        root: system.root(),
     };
     let mut out = BufWriter::new(io::stdout().lock());
     let mut code = 0;
     for (place, (given, path)) in question.paths.iter().zip(&paths).enumerate() {
-        let (judgement, remedies) = explain(&system, &subject, action, path, &surroundings, || {
-            account::groups_of_user(subject.uid)
-        });
+        let (judgement, remedies) =
+            explain(
+                &system,
+                &subject,
+                action,
+                path,
+                &surroundings,
+                || match system.root() {
+                    Some(root) => account::groups_of_user_in(root, subject.uid),
+                    None => account::groups_of_user(subject.uid),
+                },
+            );
         match judgement.verdict() {
             Verdict::Allowed => {}
             Verdict::Denied => code = DENIED,
