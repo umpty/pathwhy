@@ -41,9 +41,9 @@ pathwhy read /srv/media/films --user jellyfin --group media
 sudo pathwhy write /var/lib/app --pid 812
 ```
 
-`--group` asks what a membership would change, before you give it. `--pid` asks for a running process, with the groups and capabilities it really has, and in the files it sees, also inside a container.
+`--group` asks what a membership would change, before you give it. `--pid` asks for a running process, with the groups and capabilities it really has. On Linux it also uses the files and mounts that the process sees, which matters for a container and for a service that systemd shields.
 
-Run it with `sudo` when a directory on the way is closed to you.
+Run it with `sudo` when a directory on the way is closed to you. The suggested `setfacl` is in the package `acl` of most Linux distributions.
 
 ### In a script
 
@@ -64,16 +64,18 @@ pathwhy write --json /srv/uploads /srv/cache --user www-data
 ### What it judges
 
 - Every directory on the path, and every symbolic link in it.
-- Owner, group and mode, access control lists with their mask, and the capabilities of the process.
+- Owner, group and mode, access control lists of Linux and of macOS, and the capabilities of the process.
 - The sticky bit, immutable and append-only flags, and read-only, `noexec` and `nodev` mounts.
 - `fs.protected_symlinks`, which stops even root, and mounts that a user made for nobody else.
 - The interpreter of a script, and whether it can read the script.
 
-Where something else has a say, the answer is `unknown` and names it: SELinux, AppArmor, network file systems, `/proc` and other file systems with rules of their own, user namespaces, and on macOS the privacy and system integrity protection. For yourself the kernel is asked too, which settles most of these. Not seen at all are Landlock, seccomp and a full disk or quota.
+Where something else has a say, the answer is `unknown` and names it: SELinux, AppArmor, network file systems, `/proc` and other file systems with rules of their own, user namespaces, and on macOS the privacy protection, the system integrity protection and the sandbox of a process. For yourself the kernel is asked too, which settles SELinux and network file systems when you read, write or execute.
+
+Not seen, and not mentioned in an answer, are Landlock, seccomp, a full disk, a quota, and a program that is written to while it runs.
 
 ### How it is tested
 
-`make kernel` makes random directory trees with owners, modes, access lists, flags, links and mounts, asks about random paths in them, and then really tries each access as each user. The answer and the error have to be the same every time. It also runs the suggested commands, and checks that they are enough and that no other user gained or lost anything.
+`make kernel` makes random directory trees with owners, modes, access lists, flags, links and mounts, asks about random paths in them, and then really tries each access as each user. The answer and the error have to be the same every time. It also runs the suggested commands, and checks that they are enough and that no other user gained or lost anything, unless the output said so. On Linux 540,000 answers about 1,000 trees and on macOS 108,000 answers about 450 trees had no difference. A smaller number is compared with every change, on both systems.
 
 ## Development
 

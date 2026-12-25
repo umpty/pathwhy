@@ -220,7 +220,9 @@ impl<W: World> Walk<'_, W> {
         mount: &Rc<Mount>,
     ) -> bool {
         let Some(fuse) = mount.fuse else { return false };
-        let is_private = !fuse.allows_others && fuse.uid != self.subject.uid;
+        let is_same =
+            fuse.uid == self.subject.uid && self.subject.groups.first() == Some(&fuse.gid);
+        let is_private = !fuse.allows_others && !is_same;
         let is_known = self.judgement.blockers.iter().any(
             |blocker| matches!(&blocker.rule, Rule::Private { mount: known, .. } if known == mount),
         );

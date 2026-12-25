@@ -251,20 +251,23 @@ fn a_private_mount_stops_root() {
         mount.enforcement = Enforcement::Own;
         mount.fuse = Some(Fuse {
             uid: ANN,
+            gid: DEV,
             allows_others: false,
         });
     };
     machine.mount("/srv/box", own);
     let judgement = machine.judge(&root(), Action::Read, "/srv/box/f");
     assert_eq!(blockers(&judgement), [("private-mount", "/srv/box")]);
-    let by_ann = machine.judge(&user(ANN, &[]), Action::Read, "/srv/box/f");
+    let by_ann = machine.judge(&user(ANN, &[DEV]), Action::Read, "/srv/box/f");
     assert_eq!(by_ann.verdict(), Verdict::Unknown);
+    let in_other_group = machine.judge(&user(ANN, &[OPS, DEV]), Action::Read, "/srv/box/f");
+    assert_eq!(in_other_group.verdict(), Verdict::Denied);
     let mut mount = Mount::default();
     own(&mut mount);
     machine.hide("/srv/box", Unseen::Private(Rc::new(mount)));
     let judgement = machine.judge(&root(), Action::Read, "/srv/box/f");
     assert_eq!(blockers(&judgement), [("private-mount", "/srv/box")]);
-    let by_ann = machine.judge(&user(ANN, &[]), Action::Read, "/srv/box/f");
+    let by_ann = machine.judge(&user(ANN, &[DEV]), Action::Read, "/srv/box/f");
     assert_eq!(by_ann.doubts, [Doubt::Hidden("/srv/box".into())]);
 }
 

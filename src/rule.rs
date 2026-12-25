@@ -96,6 +96,7 @@ pub enum Code {
     ENOTDIR,
     ENOTEMPTY,
     ENXIO,
+    EOPNOTSUPP,
     EPERM,
     EROFS,
 }
@@ -114,6 +115,7 @@ impl Code {
             Self::ENOTDIR => "ENOTDIR",
             Self::ENOTEMPTY => "ENOTEMPTY",
             Self::ENXIO => "ENXIO",
+            Self::EOPNOTSUPP => "EOPNOTSUPP",
             Self::EPERM => "EPERM",
             Self::EROFS => "EROFS",
         }

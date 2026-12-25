@@ -97,9 +97,10 @@ fn fuse(kind: &str, field: &[u8]) -> Option<Fuse> {
     if !is_fuse(kind) {
         return None;
     }
-    let uid = options(field).find_map(|option| option.strip_prefix("user_id=")?.parse().ok())?;
+    let id = |name: &str| options(field).find_map(|option| option.strip_prefix(name)?.parse().ok());
     Some(Fuse {
-        uid,
+        uid: id("user_id=")?,
+        gid: id("group_id=")?,
         allows_others: has(field, "allow_other"),
     })
 }
@@ -148,7 +149,7 @@ mod tests {
         23 21 0:21 / /srv/a\\040b ro,noexec - tmpfs tmpfs rw\n\
         24 21 0:22 / /srv/nfs rw - nfs4 host:/x ro,vers=4.2\n\
         25 21 0:23 / /home/ann/box rw,nodev - fuse.sshfs ann@host: rw,user_id=1000,group_id=1000\n\
-        26 21 0:24 / /disk rw - fuseblk /dev/sdb1 rw,user_id=0,default_permissions,allow_other\n\
+        26 21 0:24 / /disk rw - fuseblk /dev/sdb1 rw,user_id=0,group_id=0,default_permissions,allow_other\n\
         27 21 0:25 / /srv/a\\040b rw - xfs /dev/sdc rw\n\
         broken line\n";
 
@@ -196,6 +197,7 @@ mod tests {
             private.fuse,
             Some(Fuse {
                 uid: 1000,
+                gid: 1000,
                 allows_others: false
             })
         );

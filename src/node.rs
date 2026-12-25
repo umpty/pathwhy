@@ -82,6 +82,7 @@ pub enum Enforcement {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Fuse {
     pub uid: u32,
+    pub gid: u32,
     pub allows_others: bool,
 }
 
