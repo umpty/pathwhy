@@ -6,7 +6,7 @@ use std::io::{self, BufRead, BufReader, Write};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::process::{Child, ChildStdin, ChildStdout, Command, ExitCode, Stdio};
 
 use rustix::fs::{Access, AtFlags, CWD, OFlags};
 use rustix::io::Errno;
@@ -76,6 +76,33 @@ pub(crate) fn identities() -> Vec<Identity> {
             become_it: ["sudo", "-n", "-u", name, "--"].map(str::to_owned).to_vec(),
         })
         .collect()
+}
+
+impl Identity {
+    /// A command that runs this program with the identity.
+    pub(crate) fn command(&self, program: &Path) -> Command {
+        if cfg!(target_os = "macos") {
+            let mut command = Command::new(&self.become_it[0]);
+            command.args(&self.become_it[1..]).arg(program);
+            command
+        } else {
+            let own = std::env::current_exe().expect("this program has a path");
+            let mut command = Command::new(own);
+            command.arg("--as").args(&self.become_it).arg(program);
+            command
+        }
+    }
+}
+
+/// Becomes somebody and then another program, which the arguments name.
+pub(crate) fn become_and_run() -> ExitCode {
+    use std::os::unix::process::CommandExt;
+    const OWN_ARGUMENTS: usize = 5;
+    become_somebody();
+    let mut arguments = std::env::args_os().skip(OWN_ARGUMENTS);
+    let program = arguments.next().expect("the program is named");
+    let error = Command::new(program).args(arguments).exec();
+    panic!("the program does not start: {error}");
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

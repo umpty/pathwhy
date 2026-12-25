@@ -60,9 +60,13 @@ struct Tally {
 }
 
 fn main() -> ExitCode {
-    if std::env::args().nth(1).as_deref() == Some("--worker") {
-        worker::serve();
-        return ExitCode::SUCCESS;
+    match std::env::args().nth(1).as_deref() {
+        Some("--worker") => {
+            worker::serve();
+            return ExitCode::SUCCESS;
+        }
+        Some("--as") => return worker::become_and_run(),
+        _ => {}
     }
     let options = options();
     assert!(
@@ -119,15 +123,33 @@ fn report(tally: &Tally, trees: u64) {
     ));
 }
 
+/// Who runs the program, and how it is told whom the question is about.
+enum Asker<'a> {
+    /// Root, with the options that name somebody.
+    Root,
+    /// Root, with the number of a process.
+    RootAbout(u32),
+    /// Whoever it is about, without any option.
+    Itself,
+    /// Somebody else, who cannot look everywhere.
+    Stranger(&'a Identity),
+}
+
 /// Asks the program about several paths at once.
-fn ask(identity: &Identity, action: &str, paths: &[PathBuf], pid: Option<u32>) -> Vec<Value> {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_pathwhy"));
+fn ask(identity: &Identity, action: &str, paths: &[PathBuf], asker: &Asker<'_>) -> Vec<Value> {
+    let program = Path::new(env!("CARGO_BIN_EXE_pathwhy"));
+    let mut command = match asker {
+        Asker::Root | Asker::RootAbout(_) => Command::new(program),
+        Asker::Itself => identity.command(program),
+        Asker::Stranger(stranger) => stranger.command(program),
+    };
     command.args([action, "--json"]);
-    match pid {
-        Some(pid) => {
+    match asker {
+        Asker::RootAbout(pid) => {
             command.args(["--pid", &pid.to_string()]);
         }
-        None => {
+        Asker::Itself => {}
+        Asker::Root | Asker::Stranger(_) => {
             command.args(&identity.options);
         }
     }
@@ -151,32 +173,64 @@ fn ask(identity: &Identity, action: &str, paths: &[PathBuf], pid: Option<u32>) -
 }
 
 fn compare(tree: &Tree, workers: &mut [Worker], random: &mut Random, tally: &mut Tally, seed: u64) {
+    let identities = worker::identities();
+    let strangers: Vec<&Identity> = identities
+        .iter()
+        .filter(|identity| identity.uid != 0 && !identity.options.is_empty())
+        .collect();
     for worker in workers {
         for action in ACTIONS {
             let paths: Vec<PathBuf> = (0..PATHS_PER_CALL)
                 .map(|_| tree.random_path(random, action == "create"))
                 .collect();
             let is_account = !worker.identity.options.is_empty();
-            let pid = (!is_account || random.one_in(3)).then(|| worker.pid());
-            let answers = ask(&worker.identity, action, &paths, pid);
+            let asker = match random.below(5) {
+                0 | 1 if is_account => Asker::Root,
+                2 if is_account => Asker::Itself,
+                3 if is_account => Asker::Stranger(strangers[random.below(strangers.len())]),
+                _ => Asker::RootAbout(worker.pid()),
+            };
+            // Root sees everything here, and a sandbox is always possible on macOS.
+            let may_be_unknown = match asker {
+                Asker::Root => false,
+                Asker::RootAbout(_) => cfg!(target_os = "macos"),
+                Asker::Itself | Asker::Stranger(_) => true,
+            };
+            let answers = ask(&worker.identity, action, &paths, &asker);
             for (path, answer) in paths.iter().zip(&answers) {
                 let real = tree.attempt(worker, action, path);
-                check(tally, &worker.identity, action, path, answer, &real, seed);
+                let attempt = Attempt {
+                    identity: &worker.identity,
+                    action,
+                    path,
+                    real,
+                    may_be_unknown,
+                };
+                check(tally, &attempt, answer, seed);
             }
         }
     }
 }
 
+/// What somebody really tried.
+struct Attempt<'a> {
+    identity: &'a Identity,
+    action: &'a str,
+    path: &'a Path,
+    /// The name of the error, or `done`.
+    real: String,
+    may_be_unknown: bool,
+}
+
 /// Counts one answer, and tells about it when the kernel does something else.
-fn check(
-    tally: &mut Tally,
-    identity: &Identity,
-    action: &str,
-    path: &Path,
-    answer: &Value,
-    real: &str,
-    seed: u64,
-) {
+fn check(tally: &mut Tally, attempt: &Attempt<'_>, answer: &Value, seed: u64) {
+    let Attempt {
+        identity,
+        action,
+        path,
+        real,
+        may_be_unknown,
+    } = attempt;
     let verdict = answer["verdict"].as_str().expect("there is a verdict");
     let is_right = match verdict {
         "allowed" => real == "done",
@@ -184,10 +238,10 @@ fn check(
         "denied" if cfg!(target_os = "macos") && answer["blockers"][0]["rule"] == "no-name" => {
             real != "done"
         }
-        "denied" => answer["blockers"][0]["error"] == real,
+        "denied" => answer["blockers"][0]["error"] == *real,
         _ => {
             tally.unknown += 1;
-            true
+            *may_be_unknown
         }
     };
     let kind = if verdict == "denied" {
@@ -246,7 +300,7 @@ fn repair(tree: &Tree, workers: &mut [Worker], random: &mut Random, tally: &mut 
         if identity.options.is_empty() {
             continue;
         }
-        let answer = ask(&identity, action, std::slice::from_ref(&path), None).remove(0);
+        let answer = ask(&identity, action, std::slice::from_ref(&path), &Asker::Root).remove(0);
         let fixes = answer["fixes"].as_array().expect("there is a list");
         let commands: Vec<Vec<&str>> = fixes
             .iter()
