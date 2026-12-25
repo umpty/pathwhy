@@ -463,3 +463,19 @@ fn macos_checks_new_directories_and_deletions_by_their_own_rights() {
     let judgement = machine.judge(&bob(), Action::Delete, "/srv/d/f");
     assert_eq!(judgement.verdict(), Verdict::Unknown);
 }
+
+#[test]
+fn macos_deletes_what_is_behind_a_link_with_a_slash() {
+    let mut machine = Machine::new(Platform::MacOs);
+    machine.directory("/srv/box", 0o777, 0, 0);
+    machine.directory("/srv/box/empty", 0o755, 0, 0);
+    machine.link("/srv/link", "box/empty", ANN);
+    machine.link("/srv/loop", "loop", ANN);
+    let judgement = machine.judge(&bob(), Action::Delete, "/srv/link/");
+    assert_eq!(judgement.verdict(), Verdict::Allowed);
+    let judgement = machine.judge(&bob(), Action::Delete, "/srv/loop/");
+    assert_eq!(blockers(&judgement), [("too-many-symlinks", "/srv/loop")]);
+    machine.platform = LINUX;
+    let judgement = machine.judge(&bob(), Action::Delete, "/srv/link/");
+    assert_eq!(blockers(&judgement), [("not-a-directory", "/srv/link")]);
+}

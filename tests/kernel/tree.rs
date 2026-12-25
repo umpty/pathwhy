@@ -183,14 +183,13 @@ impl Tree {
     pub(crate) fn attempt(&self, worker: &mut Worker, action: &str, path: &Path) -> String {
         let real = path.canonicalize();
         let is_directory = real.as_ref().is_ok_and(|path| path.is_dir());
-        let ends_in_slash = path.as_os_str().as_encoded_bytes().ends_with(b"/");
         match action {
             "read" => worker.run(Task::Read, path),
             "execute" if is_directory => worker.run(Task::Enter, path),
             "execute" => worker.run(Task::Execute, path),
             "write" if is_directory => self.attempt_creation(worker, &path.join("probe"), false),
             "write" => worker.run(Task::Write, path),
-            "create" => self.attempt_creation(worker, path, ends_in_slash),
+            "create" => self.attempt_creation(worker, path, ends_in_slash(path)),
             "delete" => self.attempt_deletion(worker, path),
             other => panic!("unknown action {other}"),
         }
@@ -224,12 +223,14 @@ impl Tree {
     }
 
     fn attempt_deletion(&self, worker: &mut Worker, path: &Path) -> String {
-        // The name itself is not followed, and everything before it is.
+        // The name itself is not followed, except on macOS before a slash.
         let (parent, name) = split(path);
-        let item = parent
-            .canonicalize()
-            .ok()
-            .and_then(|parent| self.item(&parent.join(name)));
+        let place = if cfg!(target_os = "macos") && ends_in_slash(path) {
+            path.canonicalize()
+        } else {
+            parent.canonicalize().map(|parent| parent.join(name))
+        };
+        let item = place.ok().and_then(|place| self.item(&place));
         let is_directory = item.is_some_and(|item| item.kind == Kind::Directory)
             || matches!(name.as_bytes(), b"." | b"..");
         let task = if is_directory {
@@ -271,6 +272,10 @@ impl Tree {
         }
         fs::remove_dir_all(&self.root).expect("root may do that");
     }
+}
+
+fn ends_in_slash(path: &Path) -> bool {
+    path.as_os_str().as_bytes().ends_with(b"/")
 }
 
 /// The directory and the last name, exactly as written.
@@ -340,9 +345,7 @@ impl Item {
         let path = &self.path;
         match &self.kind {
             Kind::Directory => fs::create_dir(path).expect("root may do that"),
-            Kind::Program => {
-                fs::copy(system::PROGRAM, path).expect("root may do that");
-            }
+            Kind::Program => system::make_program(path),
             Kind::Script(interpreter) => {
                 let mut file = File::create(path).expect("root may do that");
                 writeln!(file, "#!{}\nexit 0", interpreter.display()).expect("there is space");

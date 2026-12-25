@@ -739,6 +739,9 @@ impl<W: World> Walk<'_, W> {
             self.refuse_read_only(&parent, &directory);
         }
         let node = self.look(&entry)?;
+        if ends_in_slash(path) && node.kind == Kind::Link && !is_linux {
+            return self.delete_behind(&entry, &node);
+        }
         if ends_in_slash(path) && !node.is_directory() {
             self.block(
                 &entry,
@@ -777,6 +780,18 @@ impl<W: World> Walk<'_, W> {
             }
         }
         Some((parent, directory, Use::Remove))
+    }
+
+    /// On macOS a slash after a link names the directory that it leads to.
+    fn delete_behind(&mut self, path: &Path, link: &Node) -> Option<(PathBuf, Node, Use)> {
+        self.links += 1;
+        if self.links > self.platform.most_links() {
+            self.block(path, Some(link), Rule::TooManyLinks, Code::ELOOP);
+            return None;
+        }
+        let mut target = path.parent()?.join(self.target(path, link)?);
+        target.push("");
+        self.delete(&target)
     }
 
     /// `check_sticky` of Linux.

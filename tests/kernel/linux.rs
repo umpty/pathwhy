@@ -9,7 +9,10 @@ use rustix::mount::{MountFlags, MountPropagationFlags, UnmountFlags};
 use crate::random::Random;
 
 /// As an interpreter it reads the script, and alone it does nothing.
-pub(crate) const PROGRAM: &str = "/bin/dash";
+pub(crate) fn make_program(path: &Path) {
+    std::fs::copy("/bin/dash", path).expect("root may do that");
+}
+
 pub(crate) const CAN_MOUNT: bool = true;
 
 const ACCESS_LIST: &str = "system.posix_acl_access";

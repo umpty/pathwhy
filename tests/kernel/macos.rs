@@ -5,8 +5,11 @@ use std::process::Command;
 
 use crate::random::Random;
 
-/// As an interpreter it reads the script, and alone it does nothing.
-pub(crate) const PROGRAM: &str = "/bin/dash";
+/// macOS stops the copy of a program of its own, so this is a script.
+pub(crate) fn make_program(path: &Path) {
+    std::fs::write(path, "#!/bin/sh\nexit 0\n").expect("root may do that");
+}
+
 pub(crate) const CAN_MOUNT: bool = false;
 
 /// `root`, `daemon`, `_lp` and `_www`, which every macOS has.

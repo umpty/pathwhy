@@ -183,7 +183,6 @@ fn check(
         "denied" => answer["blockers"][0]["error"] == real,
         _ => {
             tally.unknown += 1;
-            say(&format!("not judged: {}", answer["unjudged"]));
             true
         }
     };
@@ -193,12 +192,30 @@ fn check(
             answer["blockers"][0]["rule"].as_str().unwrap_or("nothing")
         )
     } else {
-        format!("{action} {verdict}")
+        let reason = answer["unjudged"][0]["what"].as_str();
+        format!("{action} {verdict} {}", reason.unwrap_or_default())
     };
     *tally.answers.entry(kind).or_default() += 1;
     if !is_right {
         tally.wrong += 1;
         if tally.wrong <= 10 {
+            let _ = Command::new("ls")
+                .args([
+                    "-ld",
+                    if cfg!(target_os = "macos") {
+                        "-e"
+                    } else {
+                        "-n"
+                    },
+                ])
+                .args(
+                    answer["steps"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|step| step["path"].as_str()),
+                )
+                .status();
             say(&format!(
                 "WRONG in tree {seed}: {} {action} {}\n  kernel: {real}\n  answer: {verdict} {}\n  last step: {}",
                 identity.name,
