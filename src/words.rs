@@ -221,6 +221,9 @@ impl<N: Names> Words<'_, N> {
             Rule::MountPoint => format!("a file system is mounted on {name}"),
             Rule::NoName => "the path ends in no name that can be removed".to_owned(),
             Rule::NotExecutable(kind) => format!("{name} is a {}", kind.name()),
+            Rule::TooManyScripts => {
+                format!("{name} is a script, and it is the interpreter of too many others")
+            }
             Rule::NotOpened => {
                 format!("{name} is a socket, which is not opened. Connecting to it takes write")
             }

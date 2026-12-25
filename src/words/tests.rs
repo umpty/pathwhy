@@ -59,6 +59,7 @@ fn every_rule_has_a_sentence() {
         Rule::MountPoint,
         Rule::NoName,
         Rule::NotExecutable(Kind::Socket),
+        Rule::TooManyScripts,
         Rule::NotOpened,
         Rule::Unexplained,
     ];

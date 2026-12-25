@@ -75,7 +75,16 @@ impl Tree {
                 0 => Kind::Pipe,
                 1 => Kind::Null,
                 2 | 3 => Kind::Script("/bin/sh".into()),
-                4 => Kind::Script(items[random.below(items.len())].path.clone()),
+                4 => {
+                    let programs: Vec<&Item> = items
+                        .iter()
+                        .filter(|item| system::NESTS_SCRIPTS || item.kind == Kind::Program)
+                        .collect();
+                    match programs[..] {
+                        [] => Kind::Program,
+                        _ => Kind::Script(programs[random.below(programs.len())].path.clone()),
+                    }
+                }
                 _ => Kind::Program,
             };
             items.push(Item::random(path, kind, random));
@@ -106,7 +115,7 @@ impl Tree {
             mounts,
         };
         for item in &tree.items {
-            item.make();
+            item.make(&tree.sample());
         }
         tree.mount();
         // Directories last, so that nothing stops the rest from being made.
@@ -133,6 +142,11 @@ impl Tree {
         for (path, _) in &self.mounts {
             system::free(path);
         }
+    }
+
+    /// The program that is copied into the trees.
+    fn sample(&self) -> PathBuf {
+        self.root.with_file_name(system::SAMPLE)
     }
 
     pub(crate) fn program(&self) -> PathBuf {
@@ -249,7 +263,9 @@ impl Tree {
         };
         let answer = worker.run(task, path);
         if answer == "done" {
-            let item = item.expect("only what is in the tree can be deleted");
+            let Some(item) = item else {
+                panic!("{} was deleted and is not in the tree", path.display());
+            };
             self.free();
             let parent = item.path.parent().and_then(|parent| self.item(parent));
             if let Some(parent) = parent {
@@ -257,7 +273,7 @@ impl Tree {
                 system::set_flags(&parent.path, system::Flags::default());
                 system::clear_list(&parent.path);
             }
-            item.make();
+            item.make(&self.sample());
             item.protect();
             if let Some(parent) = parent {
                 parent.protect();
@@ -369,11 +385,13 @@ impl Item {
         }
     }
 
-    fn make(&self) {
+    fn make(&self, program: &Path) {
         let path = &self.path;
         match &self.kind {
             Kind::Directory => fs::create_dir(path).expect("root may do that"),
-            Kind::Program => system::make_program(path),
+            Kind::Program => {
+                fs::copy(program, path).expect("root may do that");
+            }
             Kind::Script(interpreter) => {
                 let mut file = File::create(path).expect("root may do that");
                 writeln!(file, "#!{}\nexit 0", interpreter.display()).expect("there is space");

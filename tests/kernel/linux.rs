@@ -8,9 +8,14 @@ use rustix::mount::{MountFlags, MountPropagationFlags, UnmountFlags};
 
 use crate::random::Random;
 
-/// As an interpreter it reads the script, and alone it does nothing.
-pub(crate) fn make_program(path: &Path) {
-    std::fs::copy("/bin/dash", path).expect("root may do that");
+pub(crate) const NESTS_SCRIPTS: bool = true;
+
+/// The name of a program next to the trees. As an interpreter it reads the script,
+/// and alone it does nothing.
+pub(crate) const SAMPLE: &str = "sample";
+
+pub(crate) fn make_sample(directory: &Path) {
+    std::fs::copy("/bin/dash", directory.join(SAMPLE)).expect("there is space");
 }
 
 pub(crate) const CAN_MOUNT: bool = true;

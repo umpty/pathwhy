@@ -92,6 +92,7 @@ pub enum Code {
     ELOOP,
     ENAMETOOLONG,
     ENOENT,
+    ENOEXEC,
     ENOTDIR,
     ENOTEMPTY,
     ENXIO,
@@ -109,6 +110,7 @@ impl Code {
             Self::ELOOP => "ELOOP",
             Self::ENAMETOOLONG => "ENAMETOOLONG",
             Self::ENOENT => "ENOENT",
+            Self::ENOEXEC => "ENOEXEC",
             Self::ENOTDIR => "ENOTDIR",
             Self::ENOTEMPTY => "ENOTEMPTY",
             Self::ENXIO => "ENXIO",
@@ -161,6 +163,8 @@ pub enum Rule {
     /// The path ends in `.`, `..` or is `/`.
     NoName,
     NotExecutable(Kind),
+    /// The interpreter of the script is a script, more often than the kernel allows.
+    TooManyScripts,
     /// A socket is connected to, and not opened.
     NotOpened,
     /// The kernel refuses, and no rule that is known here explains it.
@@ -193,6 +197,7 @@ impl Rule {
             Self::MountPoint => "mount-point",
             Self::NoName => "no-name",
             Self::NotExecutable(_) => "not-executable",
+            Self::TooManyScripts => "too-many-scripts",
             Self::NotOpened => "socket",
             Self::Unexplained => "unexplained",
         }

@@ -81,6 +81,7 @@ fn main() -> ExitCode {
     tree::open_to_everybody(&base);
     // Every user has to reach the programs.
     std::fs::copy(env!("CARGO_BIN_EXE_pathwhy"), base.join(tree::PROGRAM)).expect("there is space");
+    system::make_sample(&base);
     let program = base.join("worker");
     std::fs::copy(
         std::env::current_exe().expect("this program has a path"),

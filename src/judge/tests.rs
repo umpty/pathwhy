@@ -102,6 +102,9 @@ fn only_the_owner_follows_a_link_in_an_open_sticky_directory() {
     assert_eq!(ask(&bob(), Action::Execute, "/tmp/box"), protected);
     assert_eq!(ask(&bob(), Action::Execute, "/tmp/box/."), None);
     assert_eq!(ask(&bob(), Action::Write, "/tmp/box"), None);
+    machine.hide("/srv/box", Unseen::Hidden);
+    let judgement = machine.judge(&bob(), Action::Write, "/tmp/box");
+    assert_eq!(judgement.verdict(), Verdict::Unknown);
     machine.platform = Platform::MacOs;
     let judgement = machine.judge(&bob(), Action::Read, "/tmp/f");
     assert_eq!(judgement.verdict(), Verdict::Allowed);
@@ -355,6 +358,11 @@ fn a_script_takes_its_interpreter_along() {
         refused("/srv/unreadable", Code::EACCES)
     );
     assert_eq!(ask(&root(), "/srv/unreadable"), None);
+    machine.platform = Platform::MacOs;
+    let judgement = machine.judge(&bob(), Action::Execute, "/srv/nested");
+    assert_eq!(blockers(&judgement)[0], ("too-many-scripts", "/srv/good"));
+    let judgement = machine.judge(&bob(), Action::Execute, "/srv/good");
+    assert_eq!(judgement.verdict(), Verdict::Allowed);
 }
 
 #[test]
@@ -484,4 +492,21 @@ fn macos_makes_and_deletes_what_is_behind_a_link_with_a_slash() {
     machine.platform = LINUX;
     let judgement = machine.judge(&bob(), Action::Delete, "/srv/link/");
     assert_eq!(blockers(&judgement), [("not-a-directory", "/srv/link")]);
+}
+
+#[test]
+fn five_scripts_run_one_another_on_linux_and_six_do_not() {
+    let mut machine = Machine::new(LINUX);
+    machine.directory("/bin", 0o755, 0, 0);
+    machine.file("/bin/sh", 0o755, 0, 0);
+    machine.script("/srv/1", "/bin/sh", 0o755);
+    for number in 2..=6 {
+        let program = format!("/srv/{}", number - 1);
+        machine.script(&format!("/srv/{number}"), &program, 0o755);
+    }
+    let judgement = machine.judge(&bob(), Action::Execute, "/srv/5");
+    assert_eq!(judgement.verdict(), Verdict::Allowed);
+    let judgement = machine.judge(&bob(), Action::Execute, "/srv/6");
+    assert_eq!(blockers(&judgement), [("too-many-scripts", "/srv/1")]);
+    assert_eq!(judgement.blockers[0].code, Code::ELOOP);
 }

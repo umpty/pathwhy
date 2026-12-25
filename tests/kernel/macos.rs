@@ -5,9 +5,28 @@ use std::process::Command;
 
 use crate::random::Random;
 
-/// macOS stops the copy of a program of its own, so this is a script.
-pub(crate) fn make_program(path: &Path) {
-    std::fs::write(path, "#!/bin/sh\nexit 0\n").expect("root may do that");
+/// The kernel refuses a script as the interpreter of a script, and the C library
+/// then gives the file to a shell.
+pub(crate) const NESTS_SCRIPTS: bool = false;
+
+/// The name of a program next to the trees. As an interpreter it reads the script,
+/// and alone it does nothing.
+pub(crate) const SAMPLE: &str = "sample";
+
+/// Made here, because macOS stops the copy of a program of its own.
+pub(crate) fn make_sample(directory: &Path) {
+    const SOURCE: &str = "#include <fcntl.h>\n\
+        int main(int count, char **names) {\n\
+        return count > 1 && open(names[1], O_RDONLY) < 0;\n}\n";
+    let source = directory.join("sample.c");
+    std::fs::write(&source, SOURCE).expect("there is space");
+    let status = Command::new("cc")
+        .arg("-o")
+        .arg(directory.join(SAMPLE))
+        .arg(&source)
+        .status()
+        .expect("there is a C compiler");
+    assert!(status.success(), "the sample does not compile");
 }
 
 pub(crate) const CAN_MOUNT: bool = false;

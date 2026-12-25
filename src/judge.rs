@@ -62,6 +62,14 @@ impl Platform {
         }
     }
 
+    /// How many times the interpreter of a script may be a script, and one.
+    const fn most_interpreters(self) -> usize {
+        match self {
+            Self::Linux { .. } => 5,
+            Self::MacOs => 1,
+        }
+    }
+
     /// The length a path stays under.
     const fn longest_path(self) -> usize {
         match self {
@@ -288,12 +296,20 @@ impl<W: World> Walk<'_, W> {
                 Some((path, node, Use::Read))
             }
             Action::Write => {
-                let (path, node) = self.resolve(path, Ending::File)?;
-                if node.is_directory() {
-                    // The names of the new files come after every link.
+                let found = self.resolve(path, Ending::File);
+                // The names of new files come after every link, so for a directory
+                // none is the last. What cannot be seen may be one.
+                let may_be_directory = match &found {
+                    Some((_, node)) => node.is_directory(),
+                    None => !self.judgement.doubts.is_empty(),
+                };
+                if may_be_directory {
                     self.judgement
                         .blockers
                         .retain(|blocker| !matches!(blocker.rule, Rule::ProtectedLink { .. }));
+                }
+                let (path, node) = found?;
+                if node.is_directory() {
                     self.permit(&path, &node, Use::Enter);
                     self.add(&path, &node, Use::AddFile);
                     Some((path, node, Use::AddFile))
@@ -310,7 +326,7 @@ impl<W: World> Walk<'_, W> {
                     self.permit(&path, &node, Use::Enter);
                     Some((path, node, Use::Enter))
                 } else {
-                    self.execute(given, &path, &node, script::MOST_INTERPRETERS);
+                    self.execute(given, &path, &node, self.platform.most_interpreters());
                     Some((path, node, Use::Execute))
                 }
             }
@@ -649,7 +665,11 @@ impl<W: World> Walk<'_, W> {
             program: program.clone(),
         });
         if depth == 0 {
-            self.block(path, Some(node), Rule::TooManyLinks, Code::ELOOP);
+            let code = match self.platform {
+                Platform::Linux { .. } => Code::ELOOP,
+                Platform::MacOs => Code::ENOEXEC,
+            };
+            self.block(path, Some(node), Rule::TooManyScripts, code);
             return;
         }
         let Some((found, program_node)) = self.resolve(&program, Ending::File) else {
