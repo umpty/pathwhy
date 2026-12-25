@@ -1,6 +1,7 @@
 //! Changes to the permissions of one file on macOS.
 
 use std::path::Path;
+use std::rc::Rc;
 
 use super::{Advice, Change, Holder, Remedy, open_without_list};
 use crate::acl::{AccessList, Ace, Right, is_canonical};
@@ -64,6 +65,7 @@ pub(super) fn open(
         let lets_others = entries(node).iter().any(|ace| ace.allows);
         changes.push(Remedy::Change(Change::Mode {
             path: path.to_owned(),
+            node: Rc::new(node.clone()),
             holder: if is_first_bit && (lets_others || !is_for_owner) {
                 Holder::AnyExecute
             } else {
