@@ -1,9 +1,7 @@
 //! Puts a judgement together with what would change it.
 
-use std::path::Path;
-
 use crate::fix::{Advice, Remedy, remedies};
-use crate::judge::{Action, Judgement, Verdict, World, judge};
+use crate::judge::{Judgement, Question, Verdict, World, judge};
 use crate::subject::{Origin, Subject};
 use crate::system::Surroundings;
 
@@ -12,14 +10,13 @@ use crate::system::Surroundings;
 pub fn explain(
     world: &impl World,
     subject: &Subject,
-    action: Action,
-    path: &Path,
+    question: Question<'_>,
     surroundings: &Surroundings,
     account: impl FnOnce() -> Vec<u32>,
 ) -> (Judgement, Vec<Remedy>) {
-    let mut judgement = judge(world, subject, action, path, &surroundings.doubts);
+    let mut judgement = judge(world, subject, question, &surroundings.doubts);
     let remedies = if judgement.verdict() == Verdict::Denied {
-        match joined_later(world, subject, action, path, account) {
+        match joined_later(world, subject, question, account) {
             Some(advice) => vec![Remedy::Advice(advice)],
             None => remedies(
                 &judgement,
@@ -40,8 +37,7 @@ pub fn explain(
 fn joined_later(
     world: &impl World,
     subject: &Subject,
-    action: Action,
-    path: &Path,
+    question: Question<'_>,
     account: impl FnOnce() -> Vec<u32>,
 ) -> Option<Advice> {
     if subject.origin == Origin::Account {
@@ -54,7 +50,7 @@ fn joined_later(
         renewed.groups.extend_from_slice(more);
         // The kernel would answer for the groups of today.
         renewed.origin = Origin::Account;
-        judge(world, &renewed, action, path, &[]).verdict() != Verdict::Denied
+        judge(world, &renewed, question, &[]).verdict() != Verdict::Denied
     };
     if groups.is_empty() || !suffices(&groups) {
         return None;
@@ -76,7 +72,9 @@ fn joined_later(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::judge::Note;
+    use std::path::Path;
+
+    use crate::judge::{Action, Note};
     use crate::sample::{ANN, BOB, DEV, LINUX, Machine, OPS, user};
 
     fn machine() -> Machine {
@@ -86,15 +84,23 @@ mod tests {
         machine
     }
 
+    fn read(path: &str) -> Question<'_> {
+        Question {
+            action: Action::Read,
+            path: Path::new(path),
+            given: Path::new(path),
+        }
+    }
+
     fn ask(origin: Origin, account: &[u32]) -> Vec<Remedy> {
         let subject = Subject {
             origin,
             ..user(BOB, &[BOB])
         };
-        let path = Path::new("/srv/dev/f");
+        let question = read("/srv/dev/f");
         let around = Surroundings::default();
         let account = || account.to_vec();
-        explain(&machine(), &subject, Action::Read, path, &around, account).1
+        explain(&machine(), &subject, question, &around, account).1
     }
 
     #[test]
@@ -135,8 +141,7 @@ mod tests {
             let (judgement, _) = explain(
                 &machine(),
                 &user(BOB, &[]),
-                Action::Read,
-                Path::new(path),
+                read(path),
                 &surroundings,
                 Vec::new,
             );

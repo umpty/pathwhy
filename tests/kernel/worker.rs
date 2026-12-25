@@ -20,6 +20,19 @@ pub(crate) struct Identity {
     pub(crate) options: Vec<String>,
     /// How the worker becomes it, for [`serve`] or as a command to run it with.
     become_it: Vec<String>,
+    surroundings: Surroundings,
+}
+
+/// What a process sees that others do not.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Surroundings {
+    /// Lines for a shell in new mounts.
+    pub(crate) enter: Option<String>,
+    pub(crate) root: Option<PathBuf>,
+    /// The users and groups it has numbers for: inside, outside and how many.
+    pub(crate) users: Option<&'static str>,
+    /// The settings of the unit of systemd that it runs in.
+    pub(crate) unit: Vec<String>,
 }
 
 #[cfg(target_os = "linux")]
@@ -38,6 +51,7 @@ pub(crate) fn identities() -> Vec<Identity> {
             uid,
             options,
             become_it: vec![uid.to_string(), groups.join(","), "0".to_owned()],
+            surroundings: Surroundings::default(),
         }
     };
     let with = |uid: u32, group: u32, capabilities: u64, name: &str| Identity {
@@ -45,12 +59,14 @@ pub(crate) fn identities() -> Vec<Identity> {
         uid,
         options: Vec::new(),
         become_it: vec![uid.to_string(), group.to_string(), capabilities.to_string()],
+        surroundings: Surroundings::default(),
     };
     let root = Identity {
         name: "root".to_owned(),
         uid: 0,
         options: vec!["--user".to_owned(), "0".to_owned()],
         become_it: vec!["0".to_owned(), "0".to_owned(), u64::MAX.to_string()],
+        surroundings: Surroundings::default(),
     };
     vec![
         user(61001, &[62001]),
@@ -74,8 +90,41 @@ pub(crate) fn identities() -> Vec<Identity> {
             uid,
             options: vec!["--user".to_owned(), name.to_owned()],
             become_it: ["sudo", "-n", "-u", name, "--"].map(str::to_owned).to_vec(),
+            surroundings: Surroundings::default(),
         })
         .collect()
+}
+
+#[cfg(target_os = "linux")]
+impl Identity {
+    /// Somebody in surroundings of their own.
+    pub(crate) fn of(uid: u32, gid: u32, capabilities: u64, surroundings: Surroundings) -> Self {
+        Self {
+            name: format!("uid {uid}"),
+            uid,
+            options: ["--user", &uid.to_string(), "--group", &gid.to_string()]
+                .map(str::to_owned)
+                .to_vec(),
+            become_it: vec![uid.to_string(), gid.to_string(), capabilities.to_string()],
+            surroundings,
+        }
+    }
+
+    /// A command that runs a program as this identity with everything that the
+    /// process with this number sees.
+    pub(crate) fn command_beside(&self, pid: &str, programs: &Path, program: &str) -> Command {
+        let mut command = Command::new("nsenter");
+        command.args(["--target", pid, "--mount", "--root", "--wd=/"]);
+        if self.surroundings.users.is_some() {
+            command.args(["--user", "--setuid=0", "--setgid=0"]);
+        }
+        command
+            .arg(programs.join("worker"))
+            .arg("--as")
+            .args(&self.become_it)
+            .arg(programs.join(program));
+        command
+    }
 }
 
 impl Identity {
@@ -91,6 +140,46 @@ impl Identity {
             command.arg("--as").args(&self.become_it).arg(program);
             command
         }
+    }
+}
+
+impl Identity {
+    /// A command that starts a worker, in its surroundings when it has some.
+    fn start(&self, program: &Path) -> Command {
+        let Surroundings {
+            enter,
+            root,
+            users,
+            unit,
+        } = &self.surroundings;
+        let mut lines = String::new();
+        let mut command = if !unit.is_empty() {
+            let mut command = Command::new("systemd-run");
+            command.args(["--pipe", "--quiet", "--collect"]);
+            for setting in unit {
+                command.args(["--property", setting]);
+            }
+            command.arg(program);
+            command
+        } else if enter.is_some() || users.is_some() {
+            let mut command = Command::new("unshare");
+            if let Some(enter) = enter {
+                command.args(["--mount", "--propagation", "private"]);
+                lines.push_str(enter);
+                lines.push('\n');
+            }
+            if users.is_some() {
+                command.args(["--user", "--keep-caps"]);
+                lines.push_str("echo ready; read go\n");
+            }
+            lines.push_str("exec \"$@\"");
+            command.args(["sh", "-ec", &lines, "sh"]).arg(program);
+            command
+        } else {
+            Command::new(program)
+        };
+        command.arg("--worker").args(&self.become_it).args(root);
+        command
     }
 }
 
@@ -111,6 +200,8 @@ pub(crate) enum Task {
     Write,
     Enter,
     Execute,
+    /// Changes nothing, though the kernel refuses it like any other change.
+    Resize,
     MakeFile,
     MakeDirectory,
     Unlink,
@@ -120,11 +211,12 @@ pub(crate) enum Task {
     AskExecute,
 }
 
-const TASKS: [Task; 11] = [
+const TASKS: [Task; 12] = [
     Task::Read,
     Task::Write,
     Task::Enter,
     Task::Execute,
+    Task::Resize,
     Task::MakeFile,
     Task::MakeDirectory,
     Task::Unlink,
@@ -153,9 +245,7 @@ impl Worker {
                 .arg("--worker");
             command
         } else {
-            let mut command = Command::new(program);
-            command.arg("--worker").args(&identity.become_it);
-            command
+            identity.start(program)
         };
         let mut child = command
             .current_dir("/")
@@ -163,9 +253,19 @@ impl Worker {
             .stdout(Stdio::piped())
             .spawn()
             .expect("the worker starts");
-        let input = child.stdin.take().expect("it is a pipe");
+        let mut input = child.stdin.take().expect("it is a pipe");
         let mut output = BufReader::new(child.stdout.take().expect("it is a pipe"));
         let mut line = String::new();
+        if let Some(users) = identity.surroundings.users {
+            output.read_line(&mut line).expect("the shell is ready");
+            line.clear();
+            let map = users.replace(' ', "\n").replace(':', " ");
+            for name in ["uid_map", "gid_map"] {
+                std::fs::write(format!("/proc/{}/{name}", child.id()), format!("{map}\n"))
+                    .expect("root maps users");
+            }
+            writeln!(input, "go").expect("the shell waits");
+        }
         output
             .read_line(&mut line)
             .expect("the worker says its number");
@@ -251,6 +351,12 @@ fn become_somebody() {
         .collect();
     let capabilities: u64 = next().parse().expect("the capabilities are a number");
     let id = Uid::from_raw(uid);
+    if std::env::args().nth(1).as_deref() == Some("--worker")
+        && let Some(root) = arguments.next()
+    {
+        rustix::process::chroot(root).expect("root changes the root");
+        rustix::process::chdir("/").expect("it is there");
+    }
     thread::set_thread_groups(&groups).expect("root sets groups");
     thread::set_thread_res_gid(groups[0], groups[0], groups[0]).expect("root sets a group");
     if uid != 0 && capabilities != 0 {
@@ -286,6 +392,10 @@ fn perform(task: Task, path: &Path) -> io::Result<()> {
             Err(error) if error.raw_os_error() == Some(Errno::NXIO.raw_os_error()) => Ok(()),
             result => result.map(drop),
         },
+        Task::Resize => {
+            let file = OpenOptions::new().write(true).open(path)?;
+            file.set_len(file.metadata()?.len())
+        }
         Task::Enter => {
             rustix::process::chdir(path)?;
             rustix::process::chdir("/").map_err(io::Error::from)
@@ -337,6 +447,9 @@ fn name(error: &io::Error) -> String {
         (Errno::NAMETOOLONG, "ENAMETOOLONG"),
         (Errno::ISDIR, "EISDIR"),
         (Errno::NXIO, "ENXIO"),
+        (Errno::NOEXEC, "ENOEXEC"),
+        (Errno::OVERFLOW, "EOVERFLOW"),
+        (Errno::TXTBSY, "ETXTBSY"),
         (Errno::OPNOTSUPP, "EOPNOTSUPP"),
     ];
     names

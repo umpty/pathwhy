@@ -11,9 +11,9 @@ use clap::{Args, CommandFactory, Parser, Subcommand};
 
 use crate::account::{self, Known};
 use crate::explain::explain;
-use crate::judge::{Action, Verdict, World};
+use crate::judge::{self, Action, Verdict, World};
 use crate::report::{self, Case};
-use crate::subject::{Capabilities, Origin, Subject};
+use crate::subject::{Capabilities, Origin, Reach, Subject};
 use crate::system::System;
 use crate::words::Words;
 
@@ -223,18 +223,18 @@ fn answer(action: Action, question: &Question) -> Result<u8, Failure> {
     let mut out = BufWriter::new(io::stdout().lock());
     let mut code = 0;
     for (place, (given, path)) in question.paths.iter().zip(&paths).enumerate() {
+        let asked = judge::Question {
+            action,
+            path,
+            given,
+        };
         let (judgement, remedies) =
-            explain(
-                &system,
-                &subject,
-                action,
-                path,
-                &surroundings,
-                || match system.root() {
+            explain(&system, &subject, asked, &surroundings, || {
+                match system.root() {
                     Some(root) => account::groups_of_user_in(root, subject.uid),
                     None => account::groups_of_user(subject.uid),
-                },
-            );
+                }
+            });
         match judgement.verdict() {
             Verdict::Allowed => {}
             Verdict::Denied => code = DENIED,
@@ -289,8 +289,9 @@ fn subject(question: &Question) -> Result<Subject, Failure> {
         groups,
         capabilities,
         capabilities_after_execution: capabilities,
-        is_in_other_namespace: false,
+        reach: Reach::Everybody,
         origin: Origin::Account,
+        unit: None,
     })
 }
 

@@ -1,7 +1,7 @@
 //! What Linux tells about a process.
 
 use crate::rule::Doubt;
-use crate::subject::Capabilities;
+use crate::subject::{Capabilities, IdMap};
 
 /// The identity in `/proc/<pid>/status`.
 #[derive(Debug, PartialEq, Eq)]
@@ -82,10 +82,46 @@ pub fn confinement(label: &str) -> Option<Doubt> {
     }
 }
 
-/// Whether a table such as `/proc/self/uid_map` leaves some numbers out.
-pub fn leaves_out_ids(map: &str) -> bool {
-    let fields: Vec<&str> = map.split_whitespace().collect();
-    fields != ["0", "0", "4294967295"]
+/// The service of systemd that a process belongs to, from `/proc/<pid>/cgroup`.
+pub fn unit(groups: &str) -> Option<String> {
+    let path = groups.lines().find_map(|line| {
+        let (_, rest) = line.split_once(':')?;
+        let (controllers, path) = rest.split_once(':')?;
+        matches!(controllers, "" | "name=systemd").then_some(path)
+    })?;
+    // A session or a container is in a scope, which has no file with settings.
+    let is_unit = |name: &&str| [".service", ".scope"].iter().any(|end| name.ends_with(end));
+    path.split('/')
+        .rfind(is_unit)
+        .filter(|name| name.ends_with(".service"))
+        .map(str::to_owned)
+}
+
+/// The columns of a table such as `/proc/self/uid_map`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Side {
+    /// The numbers in the namespace that the table belongs to.
+    Inside = 0,
+    /// Those of the namespace that reads it.
+    Outside = 1,
+}
+
+/// Reads one side of the table. Lines of another shape are left out.
+pub fn parse_ids(map: &str, side: Side) -> IdMap {
+    let range = |line: &str| {
+        let fields: Vec<u32> = line
+            .split_whitespace()
+            .map(|field| field.parse().ok())
+            .collect::<Option<_>>()?;
+        Some((*fields.get(side as usize)?, *fields.get(2)?))
+    };
+    IdMap::new(map.lines().filter_map(range).collect())
+}
+
+/// Whether a list such as `/proc/sys/fs/binfmt_misc` names no format that was added
+/// to the kernel.
+pub fn has_no_formats(mut names: impl Iterator<Item = String>) -> bool {
+    names.all(|name| name == "register" || name == "status")
 }
 
 #[cfg(test)]
@@ -153,9 +189,45 @@ mod tests {
     }
 
     #[test]
-    fn sees_a_user_namespace_that_leaves_ids_out() {
-        assert!(!leaves_out_ids("         0          0 4294967295\n"));
-        assert!(leaves_out_ids("0 1000 1\n1 100000 65536\n"));
+    fn knows_which_users_have_a_number() {
+        let full = parse_ids("         0          0 4294967295\n", Side::Inside);
+        assert!(full.is_full() && full.contains(65534));
+        let partial = parse_ids("0 1000 1\n1 100000 65536\nbroken\n", Side::Inside);
+        assert!(!partial.is_full());
+        assert!(partial.contains(0) && partial.contains(65536));
+        assert!(!partial.contains(65537));
+        let outside = parse_ids("0 1000 1\n1 100000 65536\n", Side::Outside);
+        assert!(outside.contains(1000) && outside.contains(100_001));
+        assert!(!outside.contains(0));
+        assert!(!parse_ids("", Side::Inside).contains(0));
+    }
+
+    #[test]
+    fn finds_the_unit_of_a_service() {
+        for (groups, expected) in [
+            ("0::/system.slice/app@1.service\n", Some("app@1.service")),
+            ("0::/system.slice/app.service/worker\n", Some("app.service")),
+            (
+                "4:memory:/\n1:name=systemd:/system.slice/app.service\n0::/\n",
+                Some("app.service"),
+            ),
+            (
+                "0::/user.slice/user-1000.slice/user@1000.service/app.slice/x.scope\n",
+                None,
+            ),
+            ("0::/user.slice/user-1000.slice/session-3.scope\n", None),
+            ("0::/\n", None),
+            ("broken\n", None),
+        ] {
+            assert_eq!(unit(groups).as_deref(), expected, "{groups}");
+        }
+    }
+
+    #[test]
+    fn knows_the_names_that_are_no_format() {
+        let names = |names: &[&str]| has_no_formats(names.iter().map(ToString::to_string));
+        assert!(names(&["register", "status"]));
+        assert!(!names(&["register", "status", "qemu-arm"]));
     }
 
     proptest! {
@@ -163,7 +235,8 @@ mod tests {
         fn no_text_breaks_the_parsers(text: String) {
             Status::parse(&text);
             confinement(&text);
-            leaves_out_ids(&text);
+            unit(&text);
+            parse_ids(&text, Side::Outside).contains(7);
         }
     }
 }

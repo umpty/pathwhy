@@ -6,8 +6,8 @@ use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
-use super::{Action, Blocker, Judgement, Platform, Step, Unseen, World};
-use crate::node::{Enforcement, Kind, Mount, Node};
+use super::{Action, Blocker, Judgement, Note, Platform, Question, Step, Unseen, World};
+use crate::node::{Enforcement, ITSELF, Kind, Mount, Node};
 use crate::rule::{Answer, Code, Doubt, Rule, Use};
 use crate::rules::{linux, macos};
 use crate::subject::Subject;
@@ -31,12 +31,31 @@ pub(super) struct Walk<'a, W> {
     pub(super) links: usize,
     /// Whether the name to make or remove was a link with a slash after it.
     pub(super) went_behind: bool,
+    /// The last name of the path, when nothing is there.
+    missing: Option<PathBuf>,
 }
 
-impl<W: World> Walk<'_, W> {
+impl<'a, W: World> Walk<'a, W> {
+    pub(super) fn new(world: &'a W, subject: &'a Subject) -> Self {
+        Self {
+            world,
+            subject,
+            platform: world.platform(),
+            judgement: Judgement::default(),
+            links: 0,
+            went_behind: false,
+            missing: None,
+        }
+    }
+
     /// Returns the last check, for the kernel to repeat.
-    pub(super) fn run(&mut self, action: Action, path: &Path) -> Option<(PathBuf, Node, Use)> {
-        if path.as_os_str().len() >= self.platform.longest_path() {
+    pub(super) fn run(&mut self, question: Question<'_>) -> Option<(PathBuf, Node, Use)> {
+        let Question {
+            action,
+            path,
+            given,
+        } = question;
+        if given.as_os_str().len() >= self.platform.longest_path() {
             self.block(path, None, Rule::TooLong, Code::ENAMETOOLONG);
             return None;
         }
@@ -58,6 +77,9 @@ impl<W: World> Walk<'_, W> {
                     self.judgement
                         .blockers
                         .retain(|blocker| !matches!(blocker.rule, Rule::ProtectedLink { .. }));
+                }
+                if let (None, Some(missing)) = (&found, self.missing.take()) {
+                    self.judgement.notes.push(Note::AskCreate(missing));
                 }
                 let (path, node) = found?;
                 if node.is_directory() {
@@ -99,7 +121,11 @@ impl<W: World> Walk<'_, W> {
     }
 
     pub(super) fn doubt(&mut self, doubt: Doubt) {
-        if !self.judgement.doubts.contains(&doubt) {
+        // One place is enough to know that the table does not name the mount.
+        let is_unknown_mount = |doubt: &Doubt| matches!(doubt, Doubt::UnknownMount(_));
+        let is_known =
+            |known: &Doubt| *known == doubt || is_unknown_mount(known) && is_unknown_mount(&doubt);
+        if !self.judgement.doubts.iter().any(is_known) {
             self.judgement.doubts.push(doubt);
         }
     }
@@ -133,7 +159,16 @@ impl<W: World> Walk<'_, W> {
                 continue;
             }
             let next = current.join(&name);
-            let found = self.look(&next)?;
+            let found = match self.world.look(&next) {
+                Ok(found) => found,
+                Err(unseen) => {
+                    if unseen == Unseen::Missing && names.is_empty() {
+                        self.missing = Some(next.clone());
+                    }
+                    self.unseen_in(&node, &next, unseen);
+                    return None;
+                }
+            };
             if found.kind != Kind::Link {
                 (current, node) = (next, found);
                 continue;
@@ -145,6 +180,10 @@ impl<W: World> Walk<'_, W> {
             }
             if names.is_empty() && ending == Ending::File {
                 self.follow(&next, &found, &node);
+            }
+            if found.mount.follows_no_links {
+                let rule = Rule::NoLinks(Rc::clone(&found.mount));
+                self.block(&next, Some(&found), rule, Code::ELOOP);
             }
             let target = self.target(&next, &found)?;
             must_be_directory |= names.is_empty() && ends_in_slash(&target);
@@ -199,6 +238,7 @@ impl<W: World> Walk<'_, W> {
         match unseen {
             Unseen::Missing => self.block(path, None, Rule::Missing, Code::ENOENT),
             Unseen::TooLong => self.block(path, None, Rule::TooLong, Code::ENAMETOOLONG),
+            Unseen::TooDeep => self.doubt(Doubt::TooDeep(path.to_owned())),
             Unseen::Hidden => self.doubt(Doubt::Hidden(path.to_owned())),
             Unseen::Private(mount) => {
                 if !self.is_private(path, None, &mount) {
@@ -209,6 +249,17 @@ impl<W: World> Walk<'_, W> {
                 path: path.to_owned(),
                 message,
             }),
+        }
+    }
+
+    /// The same for a name in a directory that is known.
+    pub(super) fn unseen_in(&mut self, directory: &Node, path: &Path, unseen: Unseen) {
+        if unseen == Unseen::Missing && directory.mount.is_put_by_systemd() {
+            // Whoever may enter it finds nothing there.
+            let rule = Rule::HiddenBySystemd(Rc::clone(&directory.mount));
+            self.block(&directory.mount.point, None, rule, Code::ENOENT);
+        } else {
+            self.unseen(path, unseen);
         }
     }
 
@@ -246,12 +297,22 @@ impl<W: World> Walk<'_, W> {
         else {
             return;
         };
-        if link.uid != self.subject.uid
-            && directory.mode & STICKY_AND_OPEN == STICKY_AND_OPEN
-            && link.uid != directory.uid
-        {
-            let rule = Rule::ProtectedLink { owner: link.uid };
-            self.block(path, Some(link), rule, Code::EACCES);
+        if directory.mode & STICKY_AND_OPEN != STICKY_AND_OPEN {
+            return;
+        }
+        let holds_both = if link.uid == directory.uid {
+            // The same number can be shown for two users without one.
+            (link.uid_means == ITSELF && directory.uid_means == ITSELF).then_some(true)
+        } else {
+            Some(false)
+        };
+        match (link.is_owned_by(self.subject.uid), holds_both) {
+            (Some(true), _) | (_, Some(true)) => {}
+            (Some(false), Some(false)) => {
+                let rule = Rule::ProtectedLink { owner: link.uid };
+                self.block(path, Some(link), rule, Code::EACCES);
+            }
+            _ => self.doubt(Doubt::Owner(path.to_owned())),
         }
     }
 
@@ -260,14 +321,43 @@ impl<W: World> Walk<'_, W> {
         if self.is_private(path, Some(node), &node.mount) {
             return;
         }
-        let answer = if node.mount.enforcement != Enforcement::Kernel {
-            Answer::Unsure(Doubt::FileSystem(Rc::clone(&node.mount)))
-        } else if self.platform == Platform::MacOs {
-            macos::check(path, node, self.subject, purpose)
-        } else {
-            linux::check(path, node, self.subject, purpose)
+        let answer = match (node.mount.enforcement, self.platform) {
+            (Enforcement::Kernel, Platform::MacOs) => {
+                macos::check(path, node, self.subject, purpose)
+            }
+            (Enforcement::Kernel, Platform::Linux { .. }) => {
+                linux::check(path, node, self.subject, purpose)
+            }
+            (Enforcement::Unknown, _) => Answer::Unsure(Doubt::UnknownMount(path.to_owned())),
+            _ => Answer::Unsure(Doubt::FileSystem(Rc::clone(&node.mount))),
         };
+        let answer = match answer {
+            Answer::Denied(_) if node.mount.is_put_by_systemd() => {
+                Answer::Denied(Rule::HiddenBySystemd(Rc::clone(&node.mount)))
+            }
+            answer => answer,
+        };
+        self.note_temporary(node);
         self.record(path, node, purpose, answer);
+    }
+
+    fn note_temporary(&mut self, node: &Node) {
+        let point = &node.mount.point;
+        let is_temporary = [Path::new("/tmp"), Path::new("/var/tmp")].contains(&point.as_path());
+        if is_temporary && self.world.root().is_some() {
+            let by_systemd = node
+                .mount
+                .source
+                .components()
+                .any(|name| name.as_os_str().as_bytes().starts_with(b"systemd-private-"));
+            let own = Note::OwnTemporary {
+                point: point.clone(),
+                by_systemd,
+            };
+            if !self.judgement.notes.contains(&own) {
+                self.judgement.notes.push(own);
+            }
+        }
     }
 
     pub(super) fn record(&mut self, path: &Path, node: &Node, purpose: Use, answer: Answer) {

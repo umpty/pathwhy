@@ -10,7 +10,9 @@ lint-kernel:
 	CARGO_BUILD_WARNINGS=deny cargo clippy --locked --test kernel
 
 test-kernel:
-	$(if $(CI),cargo --config 'target."cfg(all())".runner = "sudo"' test --locked --test kernel -- --trees $(CI_TREES),@true)
+	$(if $(and $(CI),$(filter Linux,$(shell uname))),sudo apt-get update -qq && sudo apt-get install -y -qq btrfs-progs fsverity,@true)
+	$(if $(CI),cargo --config 'target."cfg(all())".runner = "sudo"' test --locked --test kernel -- --trees $(CI_TREES) --thrown-away yes,@true)
 
 kernel:
-	docker run --rm --privileged --cpus 4 --volume "$(CURDIR):/project" --volume pathwhy-target:/target --volume pathwhy-registry:/usr/local/cargo/registry --env CARGO_TARGET_DIR=/target --env CARGO_BUILD_JOBS=4 --workdir /project rust:1.100-trixie tests/kernel/run.sh $(KERNEL_ARGUMENTS)
+	docker run --detach --rm --name pathwhy-kernel --privileged --cgroupns private --cpus 4 --tmpfs /run --volume "$(CURDIR):/project" --volume pathwhy-target:/target --volume pathwhy-registry:/usr/local/cargo/registry --env CARGO_TARGET_DIR=/target --env CARGO_BUILD_JOBS=4 --workdir /project rust:1.100-trixie tests/kernel/run.sh
+	docker exec pathwhy-kernel tests/kernel/run.sh $(KERNEL_ARGUMENTS); code=$$?; docker rm --force pathwhy-kernel; exit $$code

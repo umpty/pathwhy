@@ -10,6 +10,12 @@ append-only: /srv/box/f has the append-only flag, so nothing in it can be change
 read-only-mount: /srv/m is mounted read-only
 noexec-mount: /srv/m is mounted noexec
 nodev-mount: /srv/m is mounted nodev, and /srv/box/f is a device
+read-only-snapshot: /srv/box/f is in a read-only snapshot, whatever the mount says
+swap-file: /srv/box/f is in use as swap, and stays as it is until that ends
+fs-verity: /srv/box/f has fs-verity, so it can never be written again
+nosymfollow-mount: /srv/m is mounted nosymfollow, and /srv/box/f is a link
+hidden-by-systemd: systemd hides /srv/m from the process, which sees an empty place there
+no-program: /srv/box/f is neither a program nor a script that names its interpreter after #!
 protected-symlink: /srv/box/f is a link of ann in a sticky directory that everybody can write to, and fs.protected_symlinks lets only its owner follow it
 private-mount: /srv/m is a fuse.sshfs mount of ann, who did not allow others
 missing: /srv/box/f does not exist

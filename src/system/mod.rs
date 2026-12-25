@@ -1,6 +1,8 @@
 //! The real files of the machine.
 
 #[cfg(target_os = "linux")]
+mod identity;
+#[cfg(target_os = "linux")]
 mod linux;
 #[cfg(target_os = "macos")]
 mod macos;
@@ -8,9 +10,10 @@ mod macos;
 pub mod mounts;
 pub mod process;
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fs::File;
-use std::io::{self, Read};
+use std::io::{self, Read, Seek};
+use std::os::fd::AsFd;
 use std::os::unix::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
 
@@ -19,8 +22,7 @@ use rustix::io::Errno;
 
 use crate::judge::Unseen;
 use crate::node::Kind;
-use crate::rule::{Doubt, Use};
-use crate::script::BEGINNING;
+use crate::rule::{Code, Doubt, Use};
 
 #[cfg(target_os = "linux")]
 pub use linux::System;
@@ -47,13 +49,27 @@ pub enum Failure {
     Read { path: PathBuf, source: io::Error },
 }
 
-fn unseen(error: Errno) -> Unseen {
+fn unseen(path: &Path, error: Errno) -> Unseen {
     match error {
-        Errno::NOENT => Unseen::Missing,
+        Errno::NAMETOOLONG if is_deep(path) => Unseen::TooDeep,
         Errno::NAMETOOLONG => Unseen::TooLong,
+        Errno::NOENT => Unseen::Missing,
         Errno::ACCESS | Errno::PERM => Unseen::Hidden,
         error => Unseen::Failed(io::Error::from(error).to_string()),
     }
+}
+
+/// Whether the whole path is too long to be looked up at once, whatever its last
+/// name is.
+fn is_deep(path: &Path) -> bool {
+    const LONGEST: usize = if cfg!(target_os = "macos") {
+        1024
+    } else {
+        4096
+    };
+    const LONGEST_NAME: usize = 255;
+    let name = path.file_name().map_or(0, OsStr::len);
+    path.as_os_str().len() >= LONGEST && name <= LONGEST_NAME
 }
 
 fn kind(kind: FileType) -> Kind {
@@ -69,7 +85,7 @@ fn kind(kind: FileType) -> Kind {
 }
 
 fn target(path: &Path) -> Result<PathBuf, Unseen> {
-    let target = rustix::fs::readlink(path, Vec::new()).map_err(unseen)?;
+    let target = rustix::fs::readlink(path, Vec::new()).map_err(|error| unseen(path, error))?;
     Ok(OsString::from_vec(target.into_bytes()).into())
 }
 
@@ -82,14 +98,15 @@ fn open(path: &Path, more: OFlags) -> Result<File, Unseen> {
     if let Ok(file) = rustix::fs::open(path, flags | more | OFlags::NOATIME, Mode::empty()) {
         return Ok(file.into());
     }
-    let file = rustix::fs::open(path, flags | more, Mode::empty()).map_err(unseen)?;
+    let file =
+        rustix::fs::open(path, flags | more, Mode::empty()).map_err(|error| unseen(path, error))?;
     Ok(file.into())
 }
 
 fn is_empty(path: &Path) -> Result<bool, Unseen> {
     let directory = open(path, OFlags::DIRECTORY)?;
-    for entry in Dir::read_from(&directory).map_err(unseen)? {
-        let entry = entry.map_err(unseen)?;
+    for entry in Dir::read_from(&directory).map_err(|error| unseen(path, error))? {
+        let entry = entry.map_err(|error| unseen(path, error))?;
         if !matches!(entry.file_name().to_bytes(), b"." | b"..") {
             return Ok(false);
         }
@@ -111,20 +128,25 @@ pub(crate) fn read_foreign(path: &Path) -> Option<String> {
     Some(String::from_utf8_lossy(&bytes).into_owned())
 }
 
-fn beginning(path: &Path) -> Result<Vec<u8>, Unseen> {
-    let file = open(path, OFlags::empty())?;
-    let mut beginning = Vec::new();
-    file.take(BEGINNING as u64)
-        .read_to_end(&mut beginning)
-        .map_err(|error| Unseen::Failed(error.to_string()))?;
-    Ok(beginning)
+fn read(path: &Path, from: u64, length: usize) -> Result<Vec<u8>, Unseen> {
+    let mut file = open(path, OFlags::empty())?;
+    let failed = |error: io::Error| Unseen::Failed(error.to_string());
+    file.seek(io::SeekFrom::Start(from)).map_err(failed)?;
+    let mut bytes = Vec::new();
+    file.take(length as u64)
+        .read_to_end(&mut bytes)
+        .map_err(failed)?;
+    Ok(bytes)
 }
 
-/// Asks the kernel with the identity that files are opened with.
-fn kernel_allows(path: &Path, access: Access) -> Option<bool> {
-    match rustix::fs::accessat(rustix::fs::CWD, path, access, AtFlags::EACCESS) {
-        Ok(()) => Some(true),
-        Err(Errno::ACCESS | Errno::PERM | Errno::ROFS) => Some(false),
+/// The answer of the kernel to `access`, for the identity that files are opened
+/// with. The path starts at the open directory.
+fn ask_kernel(root: impl AsFd, path: &Path, access: Access) -> Option<Result<(), Code>> {
+    match rustix::fs::accessat(root, path, access, AtFlags::EACCESS) {
+        Ok(()) => Some(Ok(())),
+        Err(Errno::ACCESS) => Some(Err(Code::EACCES)),
+        Err(Errno::PERM) => Some(Err(Code::EPERM)),
+        Err(Errno::ROFS) => Some(Err(Code::EROFS)),
         Err(_) => None,
     }
 }

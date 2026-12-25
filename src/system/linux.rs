@@ -8,17 +8,18 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use rustix::buffer::spare_capacity;
-use rustix::fs::{AtFlags, CWD, FileType, StatxAttributes, StatxFlags};
+use rustix::fs::{Access, AtFlags, CWD, FileType, Mode, OFlags, StatxAttributes, StatxFlags};
 use rustix::io::Errno;
 
-use super::mounts::Mounts;
-use super::process::{Status, confinement, leaves_out_ids};
+use super::identity;
+use super::mounts::{Mounts, swap_files};
+use super::process::{Side, Status, confinement, has_no_formats, parse_ids, unit};
 use super::{Failure, Surroundings, access_for, unseen};
 use crate::acl::{AccessList, parse_posix};
 use crate::judge::{Note, Platform, Unseen, World};
-use crate::node::{Flags, Kind, Node};
-use crate::rule::{Doubt, Use};
-use crate::subject::{Capabilities, Origin, Subject};
+use crate::node::{Enforcement, Flags, ITSELF, Kind, Meaning, Mount, Node};
+use crate::rule::{Code, Doubt, Use};
+use crate::subject::{Capabilities, IdMap, Origin, Reach, Subject};
 
 const LIST: &str = "system.posix_acl_access";
 
@@ -31,10 +32,45 @@ pub struct System {
     /// The table of mounts that belongs to that root.
     table: PathBuf,
     mounts: OnceCell<Mounts>,
+    /// The table of the caller, which can name more.
+    mounts_of_caller: OnceCell<Mounts>,
     platform: Platform,
-    /// The numbers that stand for every user and group without one, where the user
-    /// namespace of the caller has such.
-    unmapped: Option<(u32, u32)>,
+    users: Ids,
+    groups: Ids,
+}
+
+/// The numbers that the user namespace of the caller has for users or for groups.
+struct Ids {
+    map: IdMap,
+    /// Is shown for everybody who has none.
+    nobody: u32,
+}
+
+impl Ids {
+    fn new(map: &str, nobody: &str) -> Self {
+        Self {
+            map: parse_ids(&fs::read_to_string(map).unwrap_or_default(), Side::Inside),
+            nobody: number(nobody).unwrap_or(65534),
+        }
+    }
+
+    /// What a number that is shown can stand for.
+    fn meaning_of(&self, id: u32, mount: &Mount) -> &'static [Meaning] {
+        use Meaning::{Foreign, Itself, Unmapped};
+        if id != self.nobody {
+            return ITSELF;
+        }
+        let can_be_itself = self.map.contains(id);
+        let can_be_foreign = !self.map.is_full();
+        match (can_be_itself, can_be_foreign, mount.maps_ids) {
+            (true, false, false) => ITSELF,
+            (true, true, false) => &[Itself, Foreign],
+            (true, false, true) => &[Itself, Unmapped],
+            (true, true, true) => &[Itself, Foreign, Unmapped],
+            (false, _, false) => &[Foreign],
+            (false, _, true) => &[Foreign, Unmapped],
+        }
+    }
 }
 
 impl System {
@@ -47,20 +83,18 @@ impl System {
             |pid| PathBuf::from(format!("/proc/{pid}/mountinfo")),
         );
         let setting = |name: &str| -> u8 { number(&format!("/proc/sys/fs/{name}")).unwrap_or(0) };
-        let is_partial = ["/proc/self/uid_map", "/proc/self/gid_map"]
-            .iter()
-            .any(|map| fs::read_to_string(map).is_ok_and(|map| leaves_out_ids(&map)));
-        let nobody = |name: &str| number(&format!("/proc/sys/kernel/{name}")).unwrap_or(65534);
         Self {
             root,
             table,
             mounts: OnceCell::new(),
+            mounts_of_caller: OnceCell::new(),
             platform: Platform::Linux {
                 protects_links: setting("protected_symlinks") > 0,
                 protects_files: setting("protected_regular"),
                 protects_pipes: setting("protected_fifos"),
             },
-            unmapped: is_partial.then(|| (nobody("overflowuid"), nobody("overflowgid"))),
+            users: Ids::new("/proc/self/uid_map", "/proc/sys/kernel/overflowuid"),
+            groups: Ids::new("/proc/self/gid_map", "/proc/sys/kernel/overflowgid"),
         }
     }
 
@@ -72,8 +106,9 @@ impl System {
             groups: status.groups,
             capabilities: status.effective,
             capabilities_after_execution: status.after_execution,
-            is_in_other_namespace: false,
+            reach: Reach::Everybody,
             origin: Origin::Caller,
+            unit: None,
         })
     }
 
@@ -82,15 +117,16 @@ impl System {
         let status = status(Some(pid))?;
         let root = PathBuf::from(format!("/proc/{pid}/root/"));
         fs::symlink_metadata(&root).map_err(|source| Failure::Process { pid, source })?;
-        let namespace = |pid: &str| fs::read_link(format!("/proc/{pid}/ns/user")).ok();
-        let own = namespace("self");
         Ok(Subject {
             uid: status.uid,
             groups: status.groups,
             capabilities: status.effective,
             capabilities_after_execution: status.after_execution,
-            is_in_other_namespace: own.is_none() || own != namespace(&pid.to_string()),
+            reach: reach(pid),
             origin: Origin::Process(pid),
+            unit: fs::read_to_string(format!("/proc/{pid}/cgroup"))
+                .ok()
+                .and_then(|groups| unit(&groups)),
         })
     }
 
@@ -160,9 +196,53 @@ impl System {
     }
 
     fn mounts(&self) -> &Mounts {
-        self.mounts
-            .get_or_init(|| Mounts::parse(&fs::read(&self.table).unwrap_or_default()))
+        self.mounts.get_or_init(|| read_mounts(&self.table))
     }
+
+    /// The mount that holds a file, by its number where the kernel gives one.
+    fn mount(&self, id: Option<u64>, path: &Path) -> Rc<Mount> {
+        let Some(id) = id else {
+            let above = self.mounts().above(path);
+            return above.unwrap_or_else(|| Rc::new(Mount::unknown()));
+        };
+        if let Some(mount) = self.mounts().with(id) {
+            return mount;
+        }
+        // The table of a process leaves out the mount that its root lies in, unless
+        // the root is the point of that mount.
+        let of_caller = self
+            .mounts_of_caller
+            .get_or_init(|| read_mounts(Path::new("/proc/self/mountinfo")));
+        match of_caller.with(id) {
+            Some(mount) if self.root.is_some() => Rc::new(Mount {
+                point: PathBuf::from("/"),
+                ..Mount::clone(&mount)
+            }),
+            _ => Rc::new(Mount::unknown()),
+        }
+    }
+}
+
+/// Whose files the capabilities of a process count for.
+fn reach(pid: u32) -> Reach {
+    let namespace = |pid: &str| fs::read_link(format!("/proc/{pid}/ns/user")).ok();
+    let own = namespace("self");
+    if own.is_some() && own == namespace(&pid.to_string()) {
+        return Reach::Everybody;
+    }
+    let ids = |name: &str| {
+        fs::read_to_string(format!("/proc/{pid}/{name}"))
+            .ok()
+            .map(|map| parse_ids(&map, Side::Outside))
+    };
+    match (ids("uid_map"), ids("gid_map")) {
+        (Some(users), Some(groups)) => Reach::Among { users, groups },
+        _ => Reach::Unknown,
+    }
+}
+
+fn read_mounts(table: &Path) -> Mounts {
+    Mounts::parse(&fs::read(table).unwrap_or_default())
 }
 
 /// Whether a process has the root and the mounts of the caller.
@@ -197,7 +277,7 @@ impl World for System {
                 let mount = self.mounts().on(path).filter(|mount| mount.fuse.is_some());
                 return Err(mount.map_or(Unseen::Hidden, Unseen::Private));
             }
-            Err(error) => return Err(unseen(error)),
+            Err(error) => return Err(unseen(&real, error)),
         };
         let has_mount = found.stx_mask & StatxFlags::MNT_ID.bits() != 0;
         let mount_id = has_mount.then_some(found.stx_mnt_id);
@@ -209,6 +289,13 @@ impl World for System {
                 .contains(attribute)
                 .then_some(cleared_by)
         };
+        let mount = self.mount(mount_id, path);
+        let flags = Flags {
+            immutable: flag(StatxAttributes::IMMUTABLE, "-i"),
+            append_only: flag(StatxAttributes::APPEND, "-a"),
+            restricted: false,
+            sealed: found.stx_attributes.contains(StatxAttributes::VERITY),
+        };
         Ok(Node {
             kind,
             mode: mode & 0o7777,
@@ -219,15 +306,14 @@ impl World for System {
             } else {
                 list(&real)
             },
-            flags: Flags {
-                immutable: flag(StatxAttributes::IMMUTABLE, "-i"),
-                append_only: flag(StatxAttributes::APPEND, "-a"),
-                restricted: false,
-            },
-            mount: Rc::clone(&self.mounts().find(mount_id, path)),
-            may_be_unmapped: self
-                .unmapped
-                .is_some_and(|(uid, gid)| uid == found.stx_uid || gid == found.stx_gid),
+            flags,
+            uid_means: self.users.meaning_of(found.stx_uid, &mount),
+            gid_means: self.groups.meaning_of(found.stx_gid, &mount),
+            device: kind
+                .is_device()
+                .then_some((found.stx_rdev_major, found.stx_rdev_minor)),
+            is_frozen: is_frozen(&real, kind, &mount),
+            mount,
         })
     }
 
@@ -239,13 +325,73 @@ impl World for System {
         super::is_empty(&self.real(directory))
     }
 
-    fn beginning(&self, file: &Path) -> Result<Vec<u8>, Unseen> {
-        super::beginning(&self.real(file))
+    fn read(&self, file: &Path, from: u64, length: usize) -> Result<Vec<u8>, Unseen> {
+        super::read(&self.real(file), from, length)
     }
 
-    fn kernel_allows(&self, path: &Path, purpose: Use) -> Option<bool> {
-        super::kernel_allows(&self.real(path), access_for(purpose))
+    fn ask_kernel(&self, subject: &Subject, path: &Path, purpose: Use) -> Option<Result<(), Code>> {
+        let access = access_for(purpose);
+        if subject.origin == Origin::Caller {
+            return super::ask_kernel(CWD, path, access);
+        }
+        let flags = OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC;
+        let root = self.real(Path::new("/"));
+        let root = rustix::fs::open(root, flags, Mode::empty()).ok()?;
+        let path = path.strip_prefix("/").unwrap_or(path);
+        let path = if path.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            path
+        };
+        identity::ask_as(subject, || super::ask_kernel(root, path, access))
     }
+
+    fn standing(&self, subject: &Subject) -> Option<PathBuf> {
+        match subject.origin {
+            Origin::Caller => std::env::current_dir().ok(),
+            // The link is told as the caller sees it, which is right only there.
+            Origin::Process(pid) if self.root.is_none() => {
+                fs::read_link(format!("/proc/{pid}/cwd")).ok()
+            }
+            Origin::Process(_) | Origin::Account => None,
+        }
+    }
+
+    fn is_swap(&self, path: &Path) -> bool {
+        use std::os::unix::fs::MetadataExt;
+        let identity = |path: &Path| {
+            let found = fs::symlink_metadata(path).ok()?;
+            Some((found.dev(), found.ino()))
+        };
+        let table = fs::read("/proc/swaps").unwrap_or_default();
+        let mut files = swap_files(&table).peekable();
+        files.peek().is_some() && {
+            let asked = identity(&self.real(path));
+            asked.is_some() && files.any(|file| identity(&file) == asked)
+        }
+    }
+
+    fn has_only_known_formats(&self) -> bool {
+        fs::read_dir("/proc/sys/fs/binfmt_misc").is_ok_and(|formats| {
+            let names: Vec<String> = formats
+                .filter_map(Result::ok)
+                .map(|format| format.file_name().to_string_lossy().into_owned())
+                .collect();
+            // Without these two it is not mounted here, and says nothing.
+            !names.is_empty() && has_no_formats(names.into_iter())
+        })
+    }
+}
+
+/// Whether the file system refuses to change a file, although no option of the mount
+/// says so. The kernel asks the file system before it looks who wants it.
+fn is_frozen(path: &Path, kind: Kind, mount: &Mount) -> bool {
+    let is_told = mount.is_read_only || mount.is_read_only_everywhere;
+    if is_told || mount.enforcement != Enforcement::Kernel {
+        return false;
+    }
+    matches!(kind, Kind::File | Kind::Directory)
+        && super::ask_kernel(CWD, path, Access::WRITE_OK) == Some(Err(Code::EROFS))
 }
 
 fn list(path: &Path) -> AccessList {

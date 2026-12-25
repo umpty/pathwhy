@@ -65,17 +65,21 @@ pathwhy write --json /srv/uploads /srv/cache --user www-data
 
 - Every directory on the path, and every symbolic link in it.
 - Owner, group and mode, access control lists of Linux and of macOS, and the capabilities of the process.
-- The sticky bit, immutable and append-only flags, and read-only, `noexec` and `nodev` mounts.
+- The sticky bit, immutable and append-only flags, and read-only, `noexec`, `nodev` and `nosymfollow` mounts.
+- Read-only snapshots of btrfs, fs-verity, and a file in use as swap.
 - `fs.protected_symlinks`, which stops even root, and mounts that a user made for nobody else.
-- The interpreter of a script, and whether it can read the script.
+- The interpreter of a script, and whether it can read the script. The loader of a program.
+- What systemd hides from a service or mounts read-only for it. The answer names the setting of the unit.
 
-Where something else has a say, the answer is `unknown` and names it: SELinux, a process that AppArmor confines, network file systems, `/proc` and other file systems with rules of their own, user namespaces, and on macOS the privacy protection, the system integrity protection and the sandbox of a process. For yourself the kernel is asked too, which settles SELinux and network file systems when you read, write or execute.
+Where something else has a say, the answer is `unknown` and names it: SELinux, a process that AppArmor confines, network file systems, `/proc` and other file systems with rules of their own, owners that have no number in a user namespace, new files under an idmapped mount, a path that becomes longer than the system can look up, and on macOS the privacy protection, the system integrity protection and the sandbox of a process. A device other than `/dev/null` and its like is `unknown` for another user or process, because the control group of a container or a service can refuse it. For yourself the kernel is asked too, which settles SELinux, network file systems and devices when you read, write or execute.
 
-Not seen, and not mentioned in an answer, are Landlock, seccomp, a full disk, a quota, and a program that is written to while it runs.
+Not seen, and not mentioned in an answer, are Landlock, seccomp, a full disk, a quota, a program that is written to while it runs, the libraries that a program loads, and on macOS the signature of a program.
 
 ### How it is tested
 
 `make kernel` makes random directory trees with owners, modes, access lists, flags, links and mounts, asks about random paths in them, and then really tries each access as each user. The answer and the error have to be the same every time. It also runs the suggested commands, and checks that they are enough and that no other user gained or lost anything, unless the output said so. On Linux 540,000 answers about 1,000 trees and on macOS 108,000 answers about 450 trees had no difference. A smaller number is compared with every change, on both systems.
+
+What random trees do not lead to is made by hand and compared in the same way: a chroot, mounts of a process alone, units that systemd shields, idmapped mounts, user namespaces, a read-only snapshot, a control group that refuses devices, very deep files, and files that no kernel runs.
 
 ## Development
 

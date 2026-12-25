@@ -181,3 +181,17 @@ fn a_hidden_file_is_unknown_for_somebody_who_could_see_it() {
     // Root has no capability in a container that gives it none.
     assert!(matches!(output.status.code(), Some(1 | 3)), "{output:?}");
 }
+
+#[test]
+fn a_directory_deeper_than_a_path_is_long_is_not_judged() {
+    let place = Place::new();
+    let lines = "n=$(printf %0200d 0); i=0
+        while [ $i -lt 30 ]; do mkdir $n && cd -P $n || exit 9; i=$((i + 1)); done
+        echo x > f && cat f > /dev/null && exec \"$0\" read f";
+    let output = Command::new("sh")
+        .args(["-c", lines, env!("CARGO_BIN_EXE_pathwhy")])
+        .current_dir(&place.path)
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(3), "{output:?}");
+}

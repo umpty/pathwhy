@@ -1,20 +1,26 @@
 //! Making and removing names in a directory.
 
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
 use super::walk::{Ending, Walk, ends_in_slash, split};
 use super::{Platform, Unseen, World};
-use crate::node::{Enforcement, Kind, Node};
+use crate::node::{Enforcement, Kind, Meaning, Node};
 use crate::rule::{Answer, Basis, Code, Doubt, Rule, Use};
 use crate::rules::{linux, macos};
-use crate::subject::Capability;
-use std::os::unix::ffi::OsStrExt;
+use crate::subject::{Capability, Reach};
 
 impl<W: World> Walk<'_, W> {
     pub(super) fn add(&mut self, path: &Path, directory: &Node, purpose: Use) {
         self.refuse_read_only(path, directory);
         self.refuse_immutable(path, directory);
+        self.refuse_frozen(path, directory);
         self.permit(path, directory, purpose);
+        if directory.mount.maps_ids {
+            // The new file needs an owner that the mount has a number for.
+            self.doubt(Doubt::MappedMount(Rc::clone(&directory.mount)));
+        }
     }
 
     pub(super) fn create(&mut self, path: &Path) -> Option<(PathBuf, Node, Use)> {
@@ -38,7 +44,7 @@ impl<W: World> Walk<'_, W> {
             }
             Err(Unseen::Missing) => {}
             Err(unseen) => {
-                self.unseen(&entry, unseen);
+                self.unseen_in(&directory, &entry, unseen);
                 return None;
             }
         }
@@ -71,7 +77,18 @@ impl<W: World> Walk<'_, W> {
             // The kernel asks this before it looks for the name.
             self.refuse_read_only(&parent, &directory);
         }
-        let node = self.look(&entry)?;
+        let node = match self.world.look(&entry) {
+            Ok(node) => node,
+            Err(unseen) => {
+                self.unseen_in(&directory, &entry, unseen);
+                return None;
+            }
+        };
+        if node.uid_means.contains(&Meaning::Unmapped)
+            || node.gid_means.contains(&Meaning::Unmapped)
+        {
+            self.doubt(Doubt::Owner(entry.clone()));
+        }
         if node.kind == Kind::Link && self.is_behind(path) {
             let target = self.behind(&entry, &node)?;
             return self.delete(&target);
@@ -88,6 +105,7 @@ impl<W: World> Walk<'_, W> {
         self.judgement.entry = Some((entry.clone(), node.clone()));
         if is_linux {
             self.refuse_immutable(&parent, &directory);
+            self.refuse_frozen(&parent, &directory);
             self.permit(&parent, &directory, Use::Remove);
             self.refuse_append_only(&parent, &directory);
             self.stick(&entry, &node, &directory);
@@ -97,6 +115,9 @@ impl<W: World> Walk<'_, W> {
         }
         self.refuse_append_only(&entry, &node);
         self.refuse_immutable(&entry, &node);
+        if node.kind == Kind::File && self.world.is_swap(&entry) {
+            self.block(&entry, Some(&node), Rule::Swap, Code::EPERM);
+        }
         if !is_linux {
             self.refuse_immutable(&parent, &directory);
             self.refuse_append_only(&parent, &directory);
@@ -135,19 +156,23 @@ impl<W: World> Walk<'_, W> {
 
     /// `check_sticky` of Linux.
     pub(super) fn stick(&mut self, path: &Path, entry: &Node, directory: &Node) {
-        if !directory.is_sticky()
-            || directory.mount.enforcement != Enforcement::Kernel
-            || [entry.uid, directory.uid].contains(&self.subject.uid)
-        {
+        if !directory.is_sticky() || directory.mount.enforcement != Enforcement::Kernel {
+            return;
+        }
+        let owns = [entry, directory].map(|node| node.is_owned_by(self.subject.uid));
+        if owns.contains(&Some(true)) {
             return;
         }
         let answer = match linux::counts(Capability::Fowner, entry, self.subject) {
             Some(true) => Answer::Allowed(Basis::Capability(Capability::Fowner)),
-            Some(false) => Answer::Denied(Rule::Sticky {
+            Some(false) if !owns.contains(&None) => Answer::Denied(Rule::Sticky {
                 owner: entry.uid,
                 directory_owner: directory.uid,
             }),
-            None => Answer::Unsure(Doubt::UserNamespace(path.to_owned())),
+            _ if self.subject.reach == Reach::Unknown => {
+                Answer::Unsure(Doubt::UserNamespace(path.to_owned()))
+            }
+            _ => Answer::Unsure(Doubt::Owner(path.to_owned())),
         };
         self.record(path, entry, Use::Remove, answer);
     }

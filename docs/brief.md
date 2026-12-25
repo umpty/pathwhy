@@ -77,7 +77,7 @@ Most of the time goes to `id`, which knows the groups of an account.
 |---|---|
 | Arguments | Parsed into types first. A path is never handed to a shell. Longer paths than the kernel takes are refused as the kernel does |
 | File names | Any bytes. Control characters and characters that reorder text are escaped for people, exact in JSON, and quoted in a suggested command so that a shell reads the same bytes |
-| Files on the way | Looked at, never opened, except the first 256 bytes of a regular file that would be executed, and the names in a directory that would be deleted. Opened without waiting, so a pipe that takes the place of a file cannot stop it |
+| Files on the way | Looked at, never opened, except the start of a regular file that would be executed and the name of its loader, and the names in a directory that would be deleted. Opened without waiting, so a pipe that takes the place of a file cannot stop it |
 | Symbolic links | Followed in the text of the path, at most as many as the kernel follows. Links of `/proc` are not followed |
 | Access lists, `/proc/<pid>/status`, `/proc/<pid>/mountinfo` | Another shape than the documented one is refused or left out. The parsers are tested with random input |
 | Users and groups | Asked from `id` and `getent`, or on macOS from `id`, `ps` and `dscacheutil`, with the name as one argument. A name that starts with a dash is refused |
@@ -92,6 +92,8 @@ Out of scope: a tree that changes between the answer and the command that the us
 - **An access list entry and not a group.** Adding a user to a group opens every file of that group. `chmod o+r` opens the file to everybody. An entry opens one file to one user. Where the file system has no lists there is advice and no command, except for the group a user is in already.
 - **An empty mask.** Linux does not look at an access list when the group bits of the mode are all zero, and gives the users in it what everybody has. Every new entry ends that. The output says so, because those users then lose something.
 - **A denial that macOS forgets.** When somebody enters a directory whose mode lets everybody in, and no denial in its access list was met before the entry that allows it, the kernel remembers that the directory is open to all, and the denials that come later stop counting. So no entry is suggested that would make that happen. A list that has this order already is judged as it is written.
+- **The kernel as a second opinion.** For the caller, and for others when root asks, the kernel is asked with `access` as well. Its yes settles a doubt, except where `access` does not say what `open` does. Its no wins over everything.
+- **Devices are not judged for others.** The rules of a control group are a program in the kernel that cannot be read back. Only the devices that every container gets are taken as open.
 - **Links before a slash on macOS.** There `rmdir link/` removes the directory behind the link. For a link to a link macOS 26 and 27 differ, so the answer is `unknown`.
 - **`id` and `getent` for accounts.** Accounts can come from a directory service that a static program cannot reach.
 - **Not judged is not allowed.** The exit code for `unknown` is 3, so a script does not take it for a yes.

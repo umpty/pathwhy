@@ -5,6 +5,8 @@
 //! as each user. It needs root and is meant for a container or a machine that is
 //! thrown away: `make kernel`.
 
+#[cfg(target_os = "linux")]
+mod places;
 mod random;
 #[cfg_attr(target_os = "linux", path = "linux.rs")]
 #[cfg_attr(target_os = "macos", path = "macos.rs")]
@@ -29,6 +31,8 @@ struct Options {
     trees: u64,
     seed: u64,
     directory: PathBuf,
+    /// Also the places that change the machine for everybody, and none left out.
+    is_thrown_away: bool,
 }
 
 fn options() -> Options {
@@ -37,6 +41,7 @@ fn options() -> Options {
         seed: 1,
         // That of `TMPDIR` can be closed to others.
         directory: PathBuf::from("/tmp"),
+        is_thrown_away: false,
     };
     let mut arguments = std::env::args().skip(1);
     while let Some(name) = arguments.next() {
@@ -44,6 +49,7 @@ fn options() -> Options {
         match name.as_str() {
             "--trees" => options.trees = value().parse().expect("--trees takes a number"),
             "--seed" => options.seed = value().parse().expect("--seed takes a number"),
+            "--thrown-away" => options.is_thrown_away = value() == "yes",
             "--directory" => options.directory = value().into(),
             other => panic!("unknown option {other}"),
         }
@@ -93,6 +99,10 @@ fn main() -> ExitCode {
         .map(|identity| Worker::start(identity, &program))
         .collect();
     let mut tally = Tally::default();
+    #[cfg(target_os = "linux")]
+    {
+        tally.wrong += places::compare(&base, &program, options.is_thrown_away);
+    }
     for number in 0..options.trees {
         let seed = options.seed.wrapping_add(number);
         let mut random = Random::new(seed);
@@ -246,7 +256,11 @@ fn check(tally: &mut Tally, attempt: &Attempt<'_>, answer: &Value, seed: u64) {
         "denied" if cfg!(target_os = "macos") && answer["blockers"][0]["rule"] == "no-name" => {
             real != "done"
         }
-        "denied" => answer["blockers"][0]["error"] == *real,
+        // Every rule in these trees is known, so the kernel never has to step in.
+        "denied" => {
+            let first = &answer["blockers"][0];
+            first["error"] == *real && first["rule"] != "unexplained"
+        }
         _ => {
             tally.unknown += 1;
             *may_be_unknown

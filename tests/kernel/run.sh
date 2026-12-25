@@ -1,13 +1,18 @@
 #!/usr/bin/env bash
+# The first process of the container becomes systemd, for the units that some places need.
 set -euo pipefail
 
-if ! command -v setfacl > /dev/null || ! command -v mkfs.ext4 > /dev/null; then
+if [ "$$" = 1 ]; then
   apt-get update -qq
-  apt-get install -y -qq acl e2fsprogs > /dev/null
+  apt-get install -y -qq acl btrfs-progs e2fsprogs fsverity systemd > /dev/null 2>&1
+  exec /lib/systemd/systemd
 fi
+until systemctl is-system-running 2> /dev/null | grep -q 'running\|degraded'; do
+  sleep 1
+done
 image=$(mktemp)
 place=$(mktemp -d)
-truncate -s 512M "$image"
+truncate -s 1G "$image"
 mkfs.ext4 -q "$image"
 mount -o loop,acl "$image" "$place"
 trap 'umount -R "$place"; rm -rf "$image" "$place"' EXIT

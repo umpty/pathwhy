@@ -215,6 +215,58 @@ fn nothing_is_opened_when_that_does_not_help() {
 }
 
 #[test]
+fn what_a_unit_keeps_away_is_changed_in_the_unit() {
+    let mut machine = Machine::new(LINUX);
+    machine.root = Some("/proc/812/root".into());
+    let subject = Subject {
+        unit: Some("app.service".to_owned()),
+        ..bob()
+    };
+    machine.directory("/home", 0, 0, 0);
+    machine.mount("/home", |mount| {
+        mount.source = "/systemd/inaccessible/dir".into();
+    });
+    assert_eq!(
+        told(&machine, &subject, Action::Read, "/home/ann/f"),
+        [
+            "change ProtectHome or InaccessiblePaths in app.service. Opening /home to bob does not help"
+        ]
+    );
+    machine.directory("/srv/data", 0o777, 0, 0);
+    machine.mount("/srv", |mount| mount.is_read_only = true);
+    let ask = |machine: &Machine| told(machine, &subject, Action::Create, "/srv/data/new");
+    assert_eq!(
+        ask(&machine),
+        [
+            "add ReadWritePaths=/srv/data to app.service, when it is one of its settings that forbids this"
+        ]
+    );
+    machine.mount("/srv", |mount| mount.is_read_only_everywhere = true);
+    assert_eq!(ask(&machine), ["start bob with /srv mounted for writing"]);
+}
+
+#[test]
+fn what_no_permission_opens_gets_none() {
+    let mut machine = Machine::new(LINUX);
+    machine.file("/srv/kept", 0o600, 0, 0).is_frozen = true;
+    machine.file("/srv/sealed", 0o666, 0, 0).flags.sealed = true;
+    machine.file("/srv/swap", 0o666, 0, 0);
+    machine.swap = Some("/srv/swap".into());
+    let ask = |action, path| told(&machine, &bob(), action, path);
+    let snapshot = ["none: /srv/kept is in a snapshot. Change the original of it"];
+    assert_eq!(ask(Action::Read, "/srv/kept"), snapshot);
+    assert_eq!(ask(Action::Write, "/srv/kept"), snapshot);
+    assert_eq!(
+        ask(Action::Write, "/srv/sealed"),
+        ["none: put a new file in the place of /srv/sealed"]
+    );
+    assert_eq!(
+        ask(Action::Write, "/srv/swap"),
+        ["end that first: swapoff /srv/swap"]
+    );
+}
+
+#[test]
 fn advises_where_a_command_would_open_too_much() {
     let mut machine = Machine::new(LINUX);
     machine.directory("/srv/data", 0o755, 0, 0);

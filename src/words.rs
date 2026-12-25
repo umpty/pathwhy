@@ -8,7 +8,7 @@ use crate::fix::{Advice, Change, Holder};
 use crate::judge::{Action, Blocker, Judgement, Note, Platform, Step, Verdict};
 use crate::node::{Enforcement, Kind, Mount, Node};
 use crate::perm::Perm;
-use crate::quote::escape;
+use crate::quote::{escape, shell};
 use crate::rule::{Answer, Basis, Class, Doubt, Rule, Use};
 use crate::subject::{Origin, Subject};
 
@@ -207,6 +207,24 @@ impl<N: Names> Words<'_, N> {
             Rule::NoDevices(mount) => {
                 format!("{} is mounted nodev, and {name} is a device", point(mount))
             }
+            Rule::Frozen => {
+                format!("{name} is in a read-only snapshot, whatever the mount says")
+            }
+            Rule::Swap => format!("{name} is in use as swap, and stays as it is until that ends"),
+            Rule::Sealed => format!("{name} has fs-verity, so it can never be written again"),
+            Rule::NoLinks(mount) => {
+                format!(
+                    "{} is mounted nosymfollow, and {name} is a link",
+                    point(mount)
+                )
+            }
+            Rule::HiddenBySystemd(mount) => format!(
+                "systemd hides {} from the process, which sees an empty place there",
+                point(mount)
+            ),
+            Rule::NoProgram => format!(
+                "{name} is neither a program nor a script that names its interpreter after #!"
+            ),
             Rule::ProtectedLink { owner } => format!(
                 "{name} is a link of {} in a sticky directory that everybody can write to, and \
                  fs.protected_symlinks lets only its owner follow it",
@@ -263,13 +281,49 @@ impl<N: Names> Words<'_, N> {
                 let kind = escape(&mount.kind);
                 let who = match mount.enforcement {
                     Enforcement::Server => "its server decides",
-                    Enforcement::Own | Enforcement::Kernel => "it has rules of its own",
+                    Enforcement::Own | Enforcement::Kernel | Enforcement::Unknown => {
+                        "it has rules of its own"
+                    }
                 };
                 format!("{} is of type {kind}, and {who}", point(mount))
             }
             Doubt::UserNamespace(path) => format!(
                 "whether the capabilities of {} count for {} depends on a user namespace",
                 self.subject(),
+                escape(path)
+            ),
+            Doubt::Owner(path) => format!(
+                "the owner or the group of {} may have no number here",
+                escape(path)
+            ),
+            Doubt::MappedMount(mount) => format!(
+                "{} is mounted with other owners than it stores, and needs a number for {}",
+                point(mount),
+                self.subject()
+            ),
+            Doubt::UnknownMount(path) => format!(
+                "nothing says how the file system that holds {} is mounted",
+                escape(path)
+            ),
+            Doubt::Device(path) => {
+                format!(
+                    "{} is a device, which a control group can refuse",
+                    escape(path)
+                )
+            }
+            Doubt::TooDeep(path) => format!(
+                "the full path to {} is too long to look at",
+                escape(path.file_name().unwrap_or_default())
+            ),
+            Doubt::RelativeProgram { file, program } => format!(
+                "{} names {} without a path, and it is looked for where the process stands, \
+                 not in PATH",
+                escape(file),
+                escape(program)
+            ),
+            Doubt::Format(path) => format!(
+                "{} is neither a program for this processor nor a script with #!. A shell runs it \
+                 itself, and the kernel only when it was told how",
                 escape(path)
             ),
             Doubt::Hidden(path) => {
@@ -326,6 +380,31 @@ impl<N: Names> Words<'_, N> {
             ),
             Advice::NeverWritten(mount) => {
                 format!("none: {} cannot be written", point(mount))
+            }
+            Advice::Snapshot(path) => format!(
+                "none: {} is in a snapshot. Change the original of it",
+                escape(path)
+            ),
+            Advice::UnitSetting(mount) => {
+                let unit = match &self.subject.unit {
+                    Some(unit) => escape(unit),
+                    None => format!("the unit of {}", self.subject()),
+                };
+                format!(
+                    "change {} in {unit}. Opening {} to {} does not help",
+                    hiding_setting(&mount.point),
+                    point(mount),
+                    self.user(self.subject.uid)
+                )
+            }
+            Advice::LetUnitWrite { path, unit } => format!(
+                "add ReadWritePaths={} to {}, when it is one of its settings that forbids this",
+                escape(path),
+                escape(unit)
+            ),
+            Advice::EndSwap(path) => format!("end that first: swapoff {}", shell(path)),
+            Advice::Replace(path) => {
+                format!("none: put a new file in the place of {}", escape(path))
             }
             Advice::MountForProcess(mount) => format!(
                 "start {} with {} mounted for writing",
@@ -497,6 +576,40 @@ pub(crate) fn note(note: &Note) -> String {
             "the kernel was asked, and allows what could not be judged".to_owned()
         }
         Note::Profiles => "a program with an AppArmor profile can be refused more".to_owned(),
+        Note::Loader { program, loader } => format!(
+            "{} is a program that the kernel starts through {}",
+            escape(program),
+            escape(loader)
+        ),
+        Note::AskCreate(path) => {
+            format!(
+                "whether it can be made is the question: pathwhy create {}",
+                shell(path)
+            )
+        }
+        Note::OwnTemporary { point, by_systemd } => {
+            let reason = if *by_systemd {
+                ", which PrivateTmp in its unit gives it"
+            } else {
+                ""
+            };
+            format!("the process has a {} of its own{reason}", escape(point))
+        }
+    }
+}
+
+/// The settings of a unit that can hide this place.
+fn hiding_setting(point: &Path) -> &'static str {
+    let homes = ["/home", "/root", "/run/user"];
+    let logs = ["/dev/kmsg", "/proc/kmsg"];
+    if homes.iter().any(|home| point.starts_with(home)) {
+        "ProtectHome or InaccessiblePaths"
+    } else if logs.iter().any(|log| point == Path::new(log)) {
+        "ProtectKernelLogs"
+    } else if point.ends_with("lib/modules") {
+        "ProtectKernelModules"
+    } else {
+        "InaccessiblePaths"
     }
 }
 

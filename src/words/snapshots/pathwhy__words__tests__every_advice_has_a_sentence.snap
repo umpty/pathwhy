@@ -9,6 +9,11 @@ none for bob alone: macOS would forget who may not enter /srv/f
 none for bob alone: /srv/f takes no access list. Give it to a group of bob
 mount /srv/m with other options: vfat stores no owner or mode
 none: /srv/m cannot be written
+none: /srv/f is in a snapshot. Change the original of it
+end that first: swapoff /srv/f
+none: put a new file in the place of /srv/f
+change InaccessiblePaths in the unit of bob. Opening /srv/m to bob does not help
+add ReadWritePaths=/srv/f to app.service, when it is one of its settings that forbids this
 start bob with /srv/m mounted for writing
 open /srv/f to bob from where /srv/m can be written
 copy it out of /srv/m and execute that
