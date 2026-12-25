@@ -28,7 +28,7 @@ fix       setfacl -m u:jellyfin:--x /srv/media
           setfacl -m u:jellyfin:r-- /srv/media/films/dune.mkv
 ```
 
-The first reason is the one that decides. The later ones would refuse next. Nothing is changed: the fix is yours to run. It gives the missing right to this one user and to nobody else.
+The first reason is the one that decides. The later ones would refuse next. Nothing is changed: the fix is yours to run. It gives the missing right to this one user and to nobody else. Where the system has no such change, as with a read-only mount, the output says who else gains, or gives advice in place of a command.
 
 Without `--user` the question is about yourself. More examples:
 

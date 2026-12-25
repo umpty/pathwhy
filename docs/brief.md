@@ -33,7 +33,7 @@ Not one of them runs on macOS.
 ## What makes this one worth using
 
 1. **The answer is right.** It is compared with the kernel on hundreds of thousands of random questions, on both systems, with the error as well as the verdict, and there may not be one difference.
-2. **The fix opens nothing else.** Every command gives the missing right to the one user who asked. It keeps the rights that user had, and the mask of an access list is not widened for others. The test runs the commands and checks everybody else.
+2. **The fix opens nothing else.** Every command gives the missing right to the one user who asked. It keeps the rights that user had, and the mask of an access list is not widened for others. Where the system has no such change, the output says who else gains. The test runs the commands and checks everybody else.
 3. **It asks more.** Create and delete, a running process with its capabilities and its container, several paths at once, on Linux and macOS.
 4. **It says what it does not know** and does not guess.
 
