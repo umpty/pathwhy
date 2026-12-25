@@ -69,7 +69,7 @@ pathwhy write --json /srv/uploads /srv/cache --user www-data
 - `fs.protected_symlinks`, which stops even root, and mounts that a user made for nobody else.
 - The interpreter of a script, and whether it can read the script.
 
-Where something else has a say, the answer is `unknown` and names it: SELinux, AppArmor, network file systems, `/proc` and other file systems with rules of their own, user namespaces, and on macOS the privacy protection, the system integrity protection and the sandbox of a process. For yourself the kernel is asked too, which settles SELinux and network file systems when you read, write or execute.
+Where something else has a say, the answer is `unknown` and names it: SELinux, a process that AppArmor confines, network file systems, `/proc` and other file systems with rules of their own, user namespaces, and on macOS the privacy protection, the system integrity protection and the sandbox of a process. For yourself the kernel is asked too, which settles SELinux and network file systems when you read, write or execute.
 
 Not seen, and not mentioned in an answer, are Landlock, seccomp, a full disk, a quota, and a program that is written to while it runs.
 
