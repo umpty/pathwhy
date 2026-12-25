@@ -47,6 +47,17 @@ impl<N: Names> Words<'_, N> {
             .map_or_else(|| format!("gid {gid}"), escape)
     }
 
+    /// The number that is shown for everybody without one names nobody.
+    fn owner_of(&self, node: &Node) -> String {
+        let owner = node.owner().map(|uid| self.user(uid));
+        owner.unwrap_or_else(|| "(who has no number here)".to_owned())
+    }
+
+    fn group_of(&self, node: &Node) -> String {
+        let group = node.group().map(|gid| self.group(gid));
+        group.unwrap_or_else(|| "(which has no number here)".to_owned())
+    }
+
     fn subject(&self) -> String {
         let user = self.user(self.subject.uid);
         match self.subject.origin {
@@ -134,21 +145,21 @@ impl<N: Names> Words<'_, N> {
                 has,
             } => format!(
                 "{who} is in its group {}, which has {has}",
-                self.group(node.gid)
+                self.group_of(node)
             ),
             Basis::Mode {
                 class: Class::Others,
                 has,
             } => format!(
                 "{who} is neither its owner {} nor in its group {}, and others have {has}",
-                self.user(node.uid),
-                self.group(node.gid)
+                self.owner_of(node),
+                self.group_of(node)
             ),
             Basis::Entry { tag, has, left } => {
                 let holder = match tag {
                     Tag::User(uid) => format!("user {}", self.user(*uid)),
                     Tag::Group(gid) => format!("group {}", self.group(*gid)),
-                    _ => format!("its group {}", self.group(node.gid)),
+                    _ => format!("its group {}", self.group_of(node)),
                 };
                 let mask = if left == has {
                     String::new()
@@ -287,6 +298,7 @@ impl<N: Names> Words<'_, N> {
                 let kind = escape(&mount.kind);
                 let who = match mount.enforcement {
                     Enforcement::Server => "its server decides",
+                    Enforcement::Twice => "the program behind it can refuse more",
                     Enforcement::Own | Enforcement::Kernel | Enforcement::Unknown => {
                         "it has rules of its own"
                     }
@@ -374,6 +386,13 @@ impl<N: Names> Words<'_, N> {
                 self.user(self.subject.uid),
                 escape(path)
             ),
+            Advice::OpenBelow { path, mount } => format!(
+                "open what is below {} to {}: {} does not have to look at the access list of {}",
+                point(mount),
+                self.user(self.subject.uid),
+                escape(&mount.kind),
+                escape(path)
+            ),
             Advice::NoList { path } => format!(
                 "none for {who} alone: {path} takes no access list. Give it to a group of {who}",
                 who = self.user(self.subject.uid),
@@ -409,10 +428,15 @@ impl<N: Names> Words<'_, N> {
                 escape(unit)
             ),
             Advice::EndSwap(path) => format!("end that first: swapoff {}", shell(path)),
-            Advice::PrivateKey { path, owner } => format!(
-                "none: {} is a private key, and ssh refuses one that others may read. Use it as \
+            Advice::PrivateKey {
+                path,
+                owner,
+                is_certain,
+            } => format!(
+                "none: {} {} a private key, and ssh refuses one that others may read. Use it as \
                  {}, or give {} another key",
                 escape(path),
+                if *is_certain { "is" } else { "may be" },
                 self.user(*owner),
                 self.user(self.subject.uid)
             ),
@@ -485,6 +509,7 @@ impl<N: Names> Words<'_, N> {
                 words: rights,
                 place,
                 is_link,
+                ..
             } => {
                 let entry = format!("user:{} allow {}", self.names.user(*uid)?, rights.join(","));
                 let mut command = vec!["chmod"];
@@ -602,14 +627,19 @@ pub(crate) fn note(note: &Note) -> String {
                 shell(path)
             )
         }
-        Note::OwnTemporary { point, by_systemd } => {
-            let reason = if *by_systemd {
-                ", which PrivateTmp in its unit gives it"
-            } else {
-                ""
-            };
+        Note::OwnTemporary { point, setting } => {
+            let reason = setting.map_or_else(String::new, |setting| {
+                format!(", which {setting} in its unit gives it")
+            });
             format!("the process has a {} of its own{reason}", escape(point))
         }
+        Note::ShellRuns(path) => format!(
+            "a shell runs {} itself, so a command in a terminal can still work",
+            escape(path)
+        ),
+        Note::DockerProfile => "AppArmor confines the process with docker-default, which refuses \
+             more only in /proc and /sys"
+            .to_owned(),
     }
 }
 

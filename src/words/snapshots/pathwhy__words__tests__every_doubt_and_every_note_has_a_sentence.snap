@@ -6,6 +6,7 @@ security-module: AppArmor confines the process with docker-default
 security-module: SELinux is enforcing a policy of its own
 file-system: /srv/m is of type nfs4, and its server decides
 file-system: /srv/m is of type proc, and it has rules of its own
+file-system: /srv/m is of type fuse.mergerfs, and the program behind it can refuse more
 user-namespace: whether the capabilities of process 812 (root) count for /srv/f depends on a user namespace
 unknown-owner: the owner or the group of /srv/f may have no number here
 mapped-mount: /srv/m is mounted with other owners than it stores, and needs a number for process 812 (root)
@@ -29,5 +30,7 @@ fs.protected_regular refuses to open /srv/f with O_CREAT, as > in a shell does
 whether it can be made is the question: pathwhy create '/srv/a b'
 the process has a /tmp of its own, which PrivateTmp in its unit gives it
 the process has a /tmp of its own
+a shell runs /srv/f itself, so a command in a terminal can still work
+AppArmor confines the process with docker-default, which refuses more only in /proc and /sys
 the kernel was asked, and allows what could not be judged
 a program with an AppArmor profile can be refused more

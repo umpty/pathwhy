@@ -124,8 +124,10 @@ fn fuse(kind: &str, field: &[u8]) -> Option<Fuse> {
 
 fn enforcement(kind: &str, field: &[u8]) -> Enforcement {
     let is_in = |list: &str| list.split_whitespace().any(|known| known == kind);
-    if is_in(PLAIN) || is_fuse(kind) && has(field, "default_permissions") {
+    if is_in(PLAIN) || kind == "fuseblk" && has(field, "default_permissions") {
         Enforcement::Kernel
+    } else if is_fuse(kind) && has(field, "default_permissions") {
+        Enforcement::Twice
     } else if is_in(REMOTE) {
         Enforcement::Server
     } else {
@@ -187,6 +189,25 @@ mod tests {
         let mapped = Mounts::parse(line).with(9).unwrap();
         assert!(mapped.follows_no_links && mapped.maps_ids && mapped.is_put_by_systemd());
         assert!(!nfs.is_put_by_systemd());
+    }
+
+    #[test]
+    fn a_program_has_the_last_word_unless_it_holds_a_disk() {
+        for (kind, options, expected) in [
+            ("ext4", "rw", Enforcement::Kernel),
+            ("fuseblk", "rw,default_permissions", Enforcement::Kernel),
+            ("fuseblk", "rw", Enforcement::Own),
+            (
+                "fuse.mergerfs",
+                "rw,default_permissions",
+                Enforcement::Twice,
+            ),
+            ("fuse.sshfs", "rw", Enforcement::Own),
+            ("cifs", "rw", Enforcement::Server),
+        ] {
+            let decides = enforcement(kind, options.as_bytes());
+            assert_eq!(decides, expected, "{kind} {options}");
+        }
     }
 
     #[test]

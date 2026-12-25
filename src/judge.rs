@@ -9,7 +9,7 @@ use std::rc::Rc;
 
 use walk::Walk;
 
-use crate::node::{Enforcement, Mount, Node};
+use crate::node::{Mount, Node};
 use crate::rule::{Answer, Code, Doubt, Rule, Use};
 use crate::subject::{Origin, Subject};
 
@@ -167,7 +167,15 @@ pub enum Note {
     /// The file is not there, and making it is another question.
     AskCreate(PathBuf),
     /// The process has a directory for temporary files of its own.
-    OwnTemporary { point: PathBuf, by_systemd: bool },
+    OwnTemporary {
+        point: PathBuf,
+        /// What puts it there in the unit of the process.
+        setting: Option<&'static str>,
+    },
+    /// Shells read a file themselves that the kernel does not start.
+    ShellRuns(PathBuf),
+    /// The profile that Docker gives to every container.
+    DockerProfile,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -300,7 +308,9 @@ fn is_settled(doubt: &Doubt, asked: &Path, is_caller: bool) -> bool {
         Doubt::SecurityModule { name, .. } => is_caller && *name != "AppArmor",
         Doubt::Device(_) => is_caller,
         Doubt::FileSystem(mount) => {
-            mount.enforcement == Enforcement::Server && asked.starts_with(&mount.point)
+            // The others compare the mode alone, and their server refuses later.
+            let asks_its_server = ["nfs", "nfs4", "afs", "coda"].contains(&mount.kind.as_str());
+            asks_its_server && asked.starts_with(&mount.point)
         }
         Doubt::Owner(path)
         | Doubt::AccessList(path)

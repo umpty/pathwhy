@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use super::{Action, Blocker, Judgement, Note, Platform, Question, Step, Unseen, World};
+use crate::acl::AccessList;
 use crate::node::{Enforcement, ITSELF, Kind, Mount, Node};
 use crate::rule::{Answer, Code, Doubt, Rule, Use};
 use crate::rules::{linux, macos};
@@ -257,7 +258,10 @@ impl<'a, W: World> Walk<'a, W> {
         if unseen == Unseen::Missing && directory.mount.is_put_by_systemd() {
             // Whoever may enter it finds nothing there.
             let rule = Rule::HiddenBySystemd(Rc::clone(&directory.mount));
-            self.block(&directory.mount.point, None, rule, Code::ENOENT);
+            let mut known = self.judgement.blockers.iter();
+            if !known.any(|blocker| blocker.rule == rule) {
+                self.block(&directory.mount.point, None, rule, Code::ENOENT);
+            }
         } else {
             self.unseen(path, unseen);
         }
@@ -329,6 +333,7 @@ impl<'a, W: World> Walk<'a, W> {
                 linux::check(path, node, self.subject, purpose)
             }
             (Enforcement::Unknown, _) => Answer::Unsure(Doubt::UnknownMount(path.to_owned())),
+            (Enforcement::Twice, _) => self.check_twice(path, node, purpose),
             _ => Answer::Unsure(Doubt::FileSystem(Rc::clone(&node.mount))),
         };
         let answer = match answer {
@@ -341,18 +346,39 @@ impl<'a, W: World> Walk<'a, W> {
         self.record(path, node, purpose, answer);
     }
 
+    /// The program behind a file system can refuse what the mode allows, and can show
+    /// everybody another owner. So a refusal counts only when the kernel confirms it.
+    fn check_twice(&self, path: &Path, node: &Node, purpose: Use) -> Answer {
+        if node.list == AccessList::None
+            && let denied @ Answer::Denied(_) = linux::check(path, node, self.subject, purpose)
+            && let Some(Err(_)) = self.world.ask_kernel(self.subject, path, purpose)
+        {
+            return denied;
+        }
+        Answer::Unsure(Doubt::FileSystem(Rc::clone(&node.mount)))
+    }
+
     fn note_temporary(&mut self, node: &Node) {
         let point = &node.mount.point;
         let is_temporary = [Path::new("/tmp"), Path::new("/var/tmp")].contains(&point.as_path());
-        if is_temporary && self.world.root().is_some() {
-            let by_systemd = node
+        let homes = ["/home", "/root", "/run/user"].map(Path::new);
+        let is_empty_home = homes.contains(&point.as_path())
+            && node.mount.kind == "tmpfs"
+            && self.subject.unit.is_some();
+        if (is_temporary || is_empty_home) && self.world.root().is_some() {
+            let is_private_tmp = node
                 .mount
                 .source
                 .components()
                 .any(|name| name.as_os_str().as_bytes().starts_with(b"systemd-private-"));
+            let setting = if is_empty_home {
+                Some("ProtectHome=tmpfs")
+            } else {
+                is_private_tmp.then_some("PrivateTmp")
+            };
             let own = Note::OwnTemporary {
                 point: point.clone(),
-                by_systemd,
+                setting,
             };
             if !self.judgement.notes.contains(&own) {
                 self.judgement.notes.push(own);

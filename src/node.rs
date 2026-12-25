@@ -74,6 +74,9 @@ pub struct Flags {
 pub enum Enforcement {
     /// The kernel, by the rules that are known here.
     Kernel,
+    /// The kernel by the mode, and then the program behind the file system. Whether
+    /// access lists count is known only to the two of them.
+    Twice,
     /// A server that the kernel asks.
     Server,
     /// A program or a part of the kernel with rules of its own.
@@ -191,6 +194,19 @@ pub struct Node {
 pub const ITSELF: &[Meaning] = &[Meaning::Itself];
 
 impl Node {
+    /// The owner that is shown, when it is known who that is.
+    pub fn owner(&self) -> Option<u32> {
+        self.uid_means
+            .contains(&Meaning::Itself)
+            .then_some(self.uid)
+    }
+
+    pub fn group(&self) -> Option<u32> {
+        self.gid_means
+            .contains(&Meaning::Itself)
+            .then_some(self.gid)
+    }
+
     /// Whether this is the owner. Nothing when the number can stand for another.
     pub fn is_owned_by(&self, uid: u32) -> Option<bool> {
         if self.uid != uid || !self.uid_means.contains(&Meaning::Itself) {

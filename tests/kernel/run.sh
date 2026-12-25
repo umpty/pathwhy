@@ -4,7 +4,7 @@ set -euo pipefail
 
 if [ "$$" = 1 ]; then
   apt-get update -qq
-  apt-get install -y -qq acl btrfs-progs e2fsprogs fsverity systemd > /dev/null 2>&1
+  apt-get install -y -qq acl bindfs btrfs-progs e2fsprogs fsverity mergerfs systemd > /dev/null 2>&1
   exec /lib/systemd/systemd
 fi
 until systemctl is-system-running 2> /dev/null | grep -q 'running\|degraded'; do

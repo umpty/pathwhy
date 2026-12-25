@@ -1,5 +1,6 @@
 use super::*;
-use crate::node::{Fuse, Kind, Meaning};
+use crate::acl::AccessList;
+use crate::node::{Enforcement, Fuse, Kind, Meaning};
 use crate::program::tests::{for_another, with_loader};
 use crate::sample::{ANN, BOB, DEV, LINUX, Machine, OPS, blockers, node, root, user};
 use crate::subject::{Capabilities, Reach};
@@ -739,6 +740,8 @@ fn a_file_that_no_kernel_runs_is_refused() {
     assert_eq!(ask(&machine, "text"), unknown);
     assert_eq!(ask(&machine, "other"), unknown);
     machine.has_only_known_formats = true;
+    let notes = machine.judge(&bob(), Action::Execute, "/srv/text").notes;
+    assert_eq!(notes, [Note::ShellRuns("/srv/text".into())]);
     assert_eq!(ask(&machine, "text"), refused);
     assert_eq!(ask(&machine, "other"), unknown);
 }
@@ -771,6 +774,7 @@ fn a_place_that_systemd_hides_is_named() {
         let judgement = machine.judge(&subject, Action::Read, "/home/ann/f");
         assert_eq!(blockers(&judgement)[0], ("hidden-by-systemd", "/home"));
         assert_eq!(judgement.blockers[0].code, code);
+        assert_eq!(judgement.blockers.len(), 1);
     }
     let judgement = machine.judge(&root(), Action::Create, "/home/new");
     assert_eq!(judgement.verdict(), Verdict::Allowed);
@@ -786,13 +790,13 @@ fn a_process_with_its_own_temporary_directory_is_told_about() {
     });
     assert_eq!(notes(&machine), []);
     machine.root = Some("/proc/812/root".into());
-    let expected = |by_systemd| Note::OwnTemporary {
+    let expected = |setting| Note::OwnTemporary {
         point: "/tmp".into(),
-        by_systemd,
+        setting,
     };
-    assert_eq!(notes(&machine), [expected(true)]);
+    assert_eq!(notes(&machine), [expected(Some("PrivateTmp"))]);
     machine.mount("/tmp", |_| {});
-    assert_eq!(notes(&machine), [expected(false)]);
+    assert_eq!(notes(&machine), [expected(None)]);
 }
 
 #[test]
@@ -831,4 +835,79 @@ fn a_file_with_verity_is_never_written_again() {
     assert_eq!(ask(Action::Write), Some(Code::EPERM));
     assert_eq!(ask(Action::Read), None);
     assert_eq!(ask(Action::Delete), None);
+}
+
+#[test]
+fn a_program_behind_a_file_system_can_refuse_what_the_mode_allows() {
+    let mut machine = Machine::new(LINUX);
+    machine.directory("/srv/pool", 0o777, 0, 0);
+    machine.file("/srv/pool/open", 0o666, 0, 0);
+    machine.file("/srv/pool/closed", 0o600, 0, 0);
+    machine.file("/srv/pool/listed", 0o600, 0, 0).list = AccessList::Posix(Vec::new());
+    machine.mount("/srv/pool", |mount| mount.enforcement = Enforcement::Twice);
+    let pool = Doubt::FileSystem(Rc::clone(
+        &machine.look(Path::new("/srv/pool")).unwrap().mount,
+    ));
+    let ask = |machine: &Machine, action, path: &str| {
+        let judgement = machine.judge(&bob(), action, &format!("/srv/pool/{path}"));
+        let rule = judgement
+            .blockers
+            .first()
+            .map(|blocker| blocker.rule.name());
+        (
+            judgement.verdict(),
+            judgement.doubts == [pool.clone()],
+            rule,
+        )
+    };
+    let unknown = (Verdict::Unknown, true, None);
+    for kernel in [None, Some(Ok(()))] {
+        machine.kernel = kernel;
+        assert_eq!(ask(&machine, Action::Read, "open"), unknown);
+        assert_eq!(ask(&machine, Action::Create, "new"), unknown);
+        assert_eq!(ask(&machine, Action::Delete, "open"), unknown);
+        // Somebody else can be shown another owner.
+        assert_eq!(ask(&machine, Action::Read, "closed"), unknown);
+        assert_eq!(ask(&machine, Action::Read, "listed"), unknown);
+    }
+    machine.kernel = Some(Err(Code::EACCES));
+    let denied = |rule| (Verdict::Denied, true, Some(rule));
+    assert_eq!(ask(&machine, Action::Read, "closed"), denied("mode"));
+    assert_eq!(ask(&machine, Action::Read, "listed"), denied("unexplained"));
+}
+
+#[test]
+fn only_a_file_system_that_asks_its_server_is_settled_by_the_kernel() {
+    let mut machine = Machine::new(LINUX);
+    machine.directory("/srv/m", 0o755, 0, 0);
+    machine.kernel = Some(Ok(()));
+    for (kind, expected) in [
+        ("nfs4", Verdict::Allowed),
+        ("cifs", Verdict::Unknown),
+        ("virtiofs", Verdict::Unknown),
+    ] {
+        machine.mount("/srv/m", |mount| {
+            mount.enforcement = Enforcement::Server;
+            mount.kind = kind.to_owned();
+        });
+        let judgement = machine.judge(&bob(), Action::Read, "/srv/m");
+        assert_eq!(judgement.verdict(), expected, "{kind}");
+    }
+}
+
+#[test]
+fn a_home_that_a_unit_empties_is_told_about() {
+    let mut machine = Machine::new(LINUX);
+    machine.directory("/home", 0o755, 0, 0);
+    machine.mount("/home", |mount| mount.kind = "tmpfs".to_owned());
+    machine.root = Some("/proc/812/root".into());
+    let mut subject = bob();
+    let notes = |subject: &Subject| machine.judge(subject, Action::Read, "/home/ann/f").notes;
+    assert_eq!(notes(&subject), []);
+    subject.unit = Some("app.service".to_owned());
+    let expected = Note::OwnTemporary {
+        point: "/home".into(),
+        setting: Some("ProtectHome=tmpfs"),
+    };
+    assert_eq!(notes(&subject), [expected]);
 }

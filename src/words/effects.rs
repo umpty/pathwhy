@@ -52,15 +52,69 @@ impl<N: Names> Words<'_, N> {
         Some(format!("{who} can then {}", and(&powers)))
     }
 
+    /// What a change gives away or breaks that its command does not show.
+    pub(crate) fn warning(&self, change: &Change) -> Option<String> {
+        let (path, kind, is_key) = match change {
+            Change::Mode {
+                holder: Holder::Owner,
+                ..
+            } => return None,
+            Change::Mode {
+                path, node, is_key, ..
+            }
+            | Change::Entries {
+                path, node, is_key, ..
+            } => (path, node.kind, *is_key),
+            Change::Ace {
+                path, kind, is_key, ..
+            } => (path, *kind, *is_key),
+            _ => return None,
+        };
+        if let Change::Mode { node, .. } | Change::Entries { node, .. } = change
+            && kind == Kind::Socket
+            && is_door(path)
+        {
+            return Some(match node.uid {
+                0 => "whoever may use this socket can act as root on the host".to_owned(),
+                owner => format!(
+                    "whoever may use this socket can act as {}",
+                    self.user(owner)
+                ),
+            });
+        }
+        if kind == Kind::BlockDevice {
+            return Some("it holds every file on the disk, whatever their permissions".to_owned());
+        }
+        let refusal = self.refusal(change);
+        if is_key {
+            let more = refusal.map_or_else(String::new, |_| {
+                ", and a program that wants it private can refuse it".to_owned()
+            });
+            let is_read = match change {
+                Change::Mode { add, .. } | Change::Entries { add, .. } => add.contains(Perm::R),
+                Change::Ace { words, .. } => words.contains(&"read"),
+                _ => false,
+            };
+            return Some(format!(
+                "{} holds a private key, which {} can then {}{more}",
+                escape(path),
+                self.user(self.subject.uid),
+                if is_read { "copy" } else { "replace" }
+            ));
+        }
+        refusal
+    }
+
     /// What a program can refuse after a change, because it looks at the mode. The
     /// mask of an access list takes the place of the bits for the group there.
-    pub(crate) fn warning(&self, change: &Change) -> Option<String> {
+    fn refusal(&self, change: &Change) -> Option<String> {
         let (path, node, bits) = match change {
             Change::Mode {
                 path,
                 node,
                 holder: Holder::Group(_),
                 add,
+                ..
             } => (path, node, node.group_has() | *add),
             Change::Entries {
                 path,
@@ -92,6 +146,21 @@ impl<N: Names> Words<'_, N> {
         path.components().any(|name| name.as_os_str() == ".ssh")
             || self.names.home(node.uid).as_deref() == Some(path)
     }
+}
+
+/// Whether a program does everything it is told through this socket, as its owner.
+fn is_door(path: &Path) -> bool {
+    const DOORS: [&str; 8] = [
+        "docker.sock",
+        "podman.sock",
+        "containerd.sock",
+        "crio.sock",
+        "libvirt-sock",
+        "virtqemud-sock",
+        "lxd/unix.socket",
+        "incus/unix.socket",
+    ];
+    DOORS.iter().any(|door| path.ends_with(door))
 }
 
 /// What more there is to do for somebody who had these bits.

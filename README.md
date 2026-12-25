@@ -32,7 +32,7 @@ fix       setfacl -m u:jellyfin:--x /srv/media
 
 The first reason is the one that decides. The later ones would refuse next. Nothing is changed: the fix is yours to run. It gives the missing right to this one user and to nobody else. Where the system has no such change, as with a read-only mount, the output says who else gains, or gives advice in place of a command.
 
-Below each command is everything that it opens. To delete one file on Linux, for example, somebody has to be able to remove and replace everything in its directory. A private key is never opened to others, because `ssh` refuses it from then on, and there is a warning when a command gives a home directory a mode that `sshd` refuses.
+Below each command is everything that it opens. To delete one file on Linux, for example, somebody has to be able to remove and replace everything in its directory. A key of `ssh` is not opened to others on Linux, because `ssh` refuses it from then on. There is a warning when a command gives away another private key, gives a home directory a mode that `sshd` refuses, or opens a socket such as that of Docker, which amounts to root.
 
 Without `--user` the question is about yourself. More examples:
 
@@ -75,7 +75,7 @@ pathwhy write --json /srv/uploads /srv/cache --user www-data
 - The interpreter of a script, and whether it can read the script. The loader of a program.
 - What systemd hides from a service or mounts read-only for it. The answer names the setting of the unit.
 
-Where something else has a say, the answer is `unknown` and names it: SELinux, a process that AppArmor confines, network file systems, `/proc` and other file systems with rules of their own, owners that have no number in a user namespace, new files under an idmapped mount, a path that becomes longer than the system can look up, and on macOS the privacy protection, the system integrity protection and the sandbox of a process. A device other than `/dev/null` and its like is `unknown` for another user or process, because the control group of a container or a service can refuse it. For yourself the kernel is asked too, which settles SELinux, network file systems and devices when you read, write or execute.
+Where something else has a say, the answer is `unknown` and names it: SELinux, a process that AppArmor confines with another profile than that of Docker, network file systems, file systems with a program behind them such as mergerfs and sshfs, `/proc` and other file systems with rules of their own, owners that have no number in a user namespace, new files under an idmapped mount, a path that becomes longer than the system can look up, and on macOS the privacy protection, the system integrity protection and the sandbox of a process. A device other than `/dev/null` and its like is `unknown` for another user or process, because the control group of a container or a service can refuse it. For yourself the kernel is asked too, which settles SELinux, NFS and devices when you read, write or execute.
 
 Not seen, and not mentioned in an answer, are Landlock, seccomp, a full disk, a quota, a program that is written to while it runs, the libraries that a program loads, and on macOS the signature of a program.
 
@@ -83,7 +83,7 @@ Not seen, and not mentioned in an answer, are Landlock, seccomp, a full disk, a 
 
 `make kernel` makes random directory trees with owners, modes, access lists, flags, links and mounts, asks about random paths in them, and then really tries each access as each user. The answer and the error have to be the same every time. It also runs the suggested commands, and checks that they are enough and that no other user gained or lost anything, unless the output said so. On Linux 540,000 answers about 1,000 trees and on macOS 96,000 answers about 400 trees had no difference. A smaller number is compared with every change, on both systems.
 
-What random trees do not lead to is made by hand and compared in the same way: a chroot, mounts of a process alone, units that systemd shields, idmapped mounts, user namespaces, a read-only snapshot, a control group that refuses devices, very deep files, and files that no kernel runs.
+What random trees do not lead to is made by hand and compared in the same way: a chroot, mounts of a process alone, units that systemd shields, idmapped mounts, user namespaces, a container of Docker, a read-only snapshot, mergerfs, bindfs, a control group that refuses devices, very deep files, and files that no kernel runs.
 
 ## Development
 

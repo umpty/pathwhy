@@ -3,6 +3,7 @@ use std::rc::Rc;
 use super::*;
 use crate::acl::Ace;
 use crate::judge::World;
+use crate::node::Meaning;
 use crate::perm::Perm;
 use crate::sample::{ANN, BOB, DEV, LINUX, Machine, OPS, RW, node, root, user};
 use crate::subject::Capability;
@@ -191,6 +192,10 @@ fn every_doubt_and_every_note_has_a_sentence() {
         enforcement: Enforcement::Own,
         ..Mount::clone(&mount("proc"))
     };
+    let twice = Mount {
+        enforcement: Enforcement::Twice,
+        ..Mount::clone(&mount("fuse.mergerfs"))
+    };
     let doubts = [
         Doubt::SecurityModule {
             name: "AppArmor",
@@ -202,6 +207,7 @@ fn every_doubt_and_every_note_has_a_sentence() {
         },
         Doubt::FileSystem(mount("nfs4")),
         Doubt::FileSystem(Rc::new(own)),
+        Doubt::FileSystem(Rc::new(twice)),
         Doubt::UserNamespace(path()),
         Doubt::Owner(path()),
         Doubt::MappedMount(mount("ext4")),
@@ -242,12 +248,14 @@ fn every_doubt_and_every_note_has_a_sentence() {
         Note::AskCreate("/srv/a b".into()),
         Note::OwnTemporary {
             point: "/tmp".into(),
-            by_systemd: true,
+            setting: Some("PrivateTmp"),
         },
         Note::OwnTemporary {
             point: "/tmp".into(),
-            by_systemd: false,
+            setting: None,
         },
+        Note::ShellRuns(path()),
+        Note::DockerProfile,
         Note::KernelAgrees,
         Note::Profiles,
     ];
@@ -300,6 +308,16 @@ fn every_advice_has_a_sentence() {
             Advice::PrivateKey {
                 path: path(),
                 owner: ANN,
+                is_certain: true,
+            },
+            Advice::PrivateKey {
+                path: path(),
+                owner: ANN,
+                is_certain: false,
+            },
+            Advice::OpenBelow {
+                path: path(),
+                mount: mount("fuse.mergerfs"),
             },
             Advice::UnitSetting(mount("tmpfs")),
             Advice::LetUnitWrite {
@@ -333,6 +351,7 @@ fn tells_who_else_gains() {
     let mode = |holder| Change::Mode {
         path: "/srv/f".into(),
         node: Rc::new(node(Kind::File, 0o600, ANN, DEV)),
+        is_key: false,
         holder,
         add: Perm::X,
     };
@@ -386,4 +405,28 @@ fn the_setting_that_hides_a_place_is_named() {
         })))
     });
     insta::assert_snapshot!(told(lines));
+}
+
+#[test]
+fn an_owner_without_a_number_is_not_called_nobody() {
+    let machine = Machine::new(LINUX);
+    let subject = user(BOB, &[OPS]);
+    let words = Words {
+        names: &machine,
+        subject: &subject,
+        platform: LINUX,
+        root: machine.root(),
+    };
+    let mut owned = node(Kind::File, 0o600, 65534, 65534);
+    owned.uid_means = &[Meaning::Foreign];
+    owned.gid_means = &[Meaning::Foreign];
+    let basis = Basis::Mode {
+        class: Class::Others,
+        has: Perm::NONE,
+    };
+    assert_eq!(
+        words.basis(&owned, &basis),
+        "bob is neither its owner (who has no number here) nor in its group (which has no \
+         number here), and others have ---"
+    );
 }
