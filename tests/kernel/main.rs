@@ -35,7 +35,8 @@ fn options() -> Options {
     let mut options = Options {
         trees: 100,
         seed: 1,
-        directory: std::env::temp_dir(),
+        // That of `TMPDIR` can be closed to others.
+        directory: PathBuf::from("/tmp"),
     };
     let mut arguments = std::env::args().skip(1);
     while let Some(name) = arguments.next() {
