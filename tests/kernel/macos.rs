@@ -1,0 +1,120 @@
+//! Lists and flags of macOS.
+
+use std::path::Path;
+use std::process::Command;
+
+use crate::random::Random;
+
+/// As an interpreter it reads the script, and alone it does nothing.
+pub(crate) const PROGRAM: &str = "/bin/cat";
+pub(crate) const CAN_MOUNT: bool = false;
+
+/// `root`, `daemon`, `_lp` and `_www`, which every macOS has.
+pub(crate) fn users() -> Vec<u32> {
+    vec![0, 1, 26, 70]
+}
+
+/// `wheel`, `daemon`, `everyone`, `staff`, `_lp` and `_www`.
+pub(crate) fn groups() -> Vec<u32> {
+    vec![0, 1, 12, 20, 26, 70]
+}
+
+#[derive(Debug, Clone, Default)]
+pub(crate) struct List(Vec<String>);
+
+impl List {
+    pub(crate) fn random(random: &mut Random, is_directory: bool) -> Self {
+        const HOLDERS: [&str; 8] = [
+            "user:daemon",
+            "user:_lp",
+            "user:_www",
+            "user:root",
+            "group:everyone",
+            "group:_www",
+            "group:staff",
+            "group:daemon",
+        ];
+        const FOR_FILES: [&str; 6] = ["read", "write", "execute", "append", "delete", "readattr"];
+        const FOR_DIRECTORIES: [&str; 7] = [
+            "list",
+            "add_file",
+            "search",
+            "add_subdirectory",
+            "delete",
+            "delete_child",
+            "only_inherit,file_inherit",
+        ];
+        let words: &[&str] = if is_directory {
+            &FOR_DIRECTORIES
+        } else {
+            &FOR_FILES
+        };
+        let entry = |random: &mut Random| {
+            let verb = random.pick(&["allow", "allow", "deny"]);
+            let rights: Vec<&str> = words.iter().copied().filter(|_| random.one_in(3)).collect();
+            let rights = if rights.is_empty() || rights == ["only_inherit,file_inherit"] {
+                "delete".to_owned()
+            } else {
+                rights.join(",")
+            };
+            format!("{} {verb} {rights}", random.pick(&HOLDERS))
+        };
+        Self((0..=random.below(3)).map(|_| entry(random)).collect())
+    }
+
+    pub(crate) fn is_set(&self) -> bool {
+        false
+    }
+
+    /// In this order, which is not always the one that `chmod +a` would give.
+    pub(crate) fn apply(&self, path: &Path, _: u32) {
+        for (place, entry) in self.0.iter().enumerate() {
+            run("chmod", &["+a#", &place.to_string(), entry], path);
+        }
+    }
+}
+
+pub(crate) fn clear_list(path: &Path) {
+    run("chmod", &["-N"], path);
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct Flags(Option<&'static str>);
+
+impl Flags {
+    pub(crate) fn random(random: &mut Random) -> Self {
+        Self(Some(random.pick(&["uchg", "uappnd", "schg", "sappnd"])))
+    }
+}
+
+pub(crate) fn set_flags(path: &Path, flags: Flags) {
+    run("chflags", &["-h", flags.0.unwrap_or("0")], path);
+}
+
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Options;
+
+impl Options {
+    pub(crate) fn random(_: &mut Random) -> Self {
+        Self
+    }
+}
+
+pub(crate) fn mount(_: &Path) {}
+
+pub(crate) fn restrict(_: &Path, _: &Options) {}
+
+pub(crate) fn unmount(_: &Path) {}
+
+fn run(program: &str, arguments: &[&str], path: &Path) {
+    let status = Command::new(program)
+        .args(arguments)
+        .arg(path)
+        .status()
+        .expect("every macOS has it");
+    assert!(
+        status.success(),
+        "{program} {arguments:?} {}",
+        path.display()
+    );
+}

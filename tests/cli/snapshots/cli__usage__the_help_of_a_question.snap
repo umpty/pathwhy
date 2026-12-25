@@ -1,0 +1,44 @@
+---
+source: tests/cli/usage.rs
+expression: text(&output.stdout)
+---
+Read a file, or list a directory
+
+Usage: pathwhy read [OPTIONS] <PATH>...
+
+Arguments:
+  <PATH>...  The paths to explain
+
+Options:
+  -u, --user <USER>    Ask for this user, by name or number, instead of for yourself
+  -g, --group <GROUP>  Ask as if the user were also in this group, by name or number. Can be given
+                       more than once
+  -p, --pid <PID>      Ask for this running process, with its groups and capabilities, and in the
+                       files that it sees
+      --steps          Show every check on the way
+      --json           Write one JSON object per line
+  -q, --quiet          Write only errors, and answer with the exit code
+  -h, --help           Print help
+
+A relative path counts from the root of the file system, so every directory above
+it has to let the user through.
+
+With --json every line is one path:
+  path      as it was given. path_hex is added when it is not text
+  action    read, write, execute, create or delete
+  subject   uid, user, groups and pid
+  verdict   allowed, denied or unknown
+  blockers  every rule that refuses, the one that decides first: path, rule,
+            error and text
+  fixes     the smallest changes, in this order: command as a list of words,
+            shell as a line for a shell, opens_to for others who gain, closes
+            when others in the access list lose something, or advice
+  unjudged  what could change the verdict and cannot be judged: what and text
+  notes     what is good to know
+  steps     every check on the way: path, kind, mode, uid, gid, allowed and text
+
+Exit codes:
+  0  allowed
+  1  denied, for at least one path
+  2  wrong usage
+  3  not denied, and something could not be judged or examined

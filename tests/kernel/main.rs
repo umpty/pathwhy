@@ -1,0 +1,328 @@
+//! Compares every answer of the program with what the kernel does.
+//!
+//! Makes random trees with owners, modes, access lists, flags, links and mounts,
+//! asks the program about random paths in them, and then really tries the access
+//! as each user. It needs root and is meant for a container or a machine that is
+//! thrown away: `make kernel`.
+
+mod random;
+#[cfg_attr(target_os = "linux", path = "linux.rs")]
+#[cfg_attr(target_os = "macos", path = "macos.rs")]
+mod system;
+mod tree;
+mod worker;
+
+use std::collections::BTreeMap;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitCode};
+
+use random::Random;
+use serde_json::Value;
+use tree::Tree;
+use worker::{Identity, Task, Worker};
+
+const ACTIONS: [&str; 5] = ["read", "write", "execute", "create", "delete"];
+const PATHS_PER_CALL: usize = 12;
+
+struct Options {
+    trees: u64,
+    seed: u64,
+    directory: PathBuf,
+}
+
+fn options() -> Options {
+    let mut options = Options {
+        trees: 100,
+        seed: 1,
+        directory: std::env::temp_dir(),
+    };
+    let mut arguments = std::env::args().skip(1);
+    while let Some(name) = arguments.next() {
+        let mut value = || arguments.next().expect("every option takes a value");
+        match name.as_str() {
+            "--trees" => options.trees = value().parse().expect("--trees takes a number"),
+            "--seed" => options.seed = value().parse().expect("--seed takes a number"),
+            "--directory" => options.directory = value().into(),
+            other => panic!("unknown option {other}"),
+        }
+    }
+    options
+}
+
+#[derive(Default)]
+struct Tally {
+    answers: BTreeMap<String, u64>,
+    unknown: u64,
+    fixes: u64,
+    wrong: u64,
+}
+
+fn main() -> ExitCode {
+    if std::env::args().nth(1).as_deref() == Some("--worker") {
+        worker::serve();
+        return ExitCode::SUCCESS;
+    }
+    let options = options();
+    assert!(
+        rustix::process::geteuid().is_root(),
+        "only root can act as every user"
+    );
+    let base = tempfile::Builder::new()
+        .prefix("pathwhy-kernel-")
+        .tempdir_in(&options.directory)
+        .expect("the directory can be written");
+    let base = base.path().canonicalize().expect("the directory is there");
+    tree::open_to_everybody(&base);
+    let mut workers: Vec<Worker> = worker::identities()
+        .into_iter()
+        .map(Worker::start)
+        .collect();
+    let mut tally = Tally::default();
+    for number in 0..options.trees {
+        let seed = options.seed.wrapping_add(number);
+        let mut random = Random::new(seed);
+        let tree = Tree::make(&base.join(format!("t{seed}")), &mut random);
+        compare(&tree, &mut workers, &mut random, &mut tally, seed);
+        repair(&tree, &mut workers, &mut random, &mut tally, seed);
+        tree.remove();
+    }
+    report(&tally, options.trees);
+    if tally.wrong == 0 {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    }
+}
+
+fn say(text: &str) {
+    let mut out = std::io::stdout().lock();
+    writeln!(out, "{text}").expect("the output can be written");
+}
+
+fn report(tally: &Tally, trees: u64) {
+    let total: u64 = tally.answers.values().sum();
+    say(&format!("{total} answers about {trees} trees"));
+    for (kind, count) in &tally.answers {
+        say(&format!("  {count:>8} {kind}"));
+    }
+    say(&format!(
+        "{} not judged, {} fixes applied, {} wrong",
+        tally.unknown, tally.fixes, tally.wrong
+    ));
+}
+
+/// Asks the program about several paths at once.
+fn ask(identity: &Identity, action: &str, paths: &[PathBuf], pid: Option<u32>) -> Vec<Value> {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_pathwhy"));
+    command.args([action, "--json"]);
+    match pid {
+        Some(pid) => {
+            command.args(["--pid", &pid.to_string()]);
+        }
+        None => {
+            command.args(&identity.options);
+        }
+    }
+    let output = command
+        .arg("--")
+        .args(paths)
+        .output()
+        .expect("the program runs");
+    let text = String::from_utf8(output.stdout).expect("the output is text");
+    let answers: Vec<Value> = text
+        .lines()
+        .map(|line| serde_json::from_str(line).expect("every line is an object"))
+        .collect();
+    assert_eq!(
+        answers.len(),
+        paths.len(),
+        "{action} for {identity:?} gave {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    answers
+}
+
+fn compare(tree: &Tree, workers: &mut [Worker], random: &mut Random, tally: &mut Tally, seed: u64) {
+    for worker in workers {
+        for action in ACTIONS {
+            let paths: Vec<PathBuf> = (0..PATHS_PER_CALL)
+                .map(|_| tree.random_path(random, action == "create"))
+                .collect();
+            let is_account = !worker.identity.options.is_empty();
+            let pid = (!is_account || random.one_in(3)).then(|| worker.pid());
+            let answers = ask(&worker.identity, action, &paths, pid);
+            for (path, answer) in paths.iter().zip(&answers) {
+                let real = tree.attempt(worker, action, path);
+                check(tally, &worker.identity, action, path, answer, &real, seed);
+            }
+        }
+    }
+}
+
+/// Counts one answer, and tells about it when the kernel does something else.
+fn check(
+    tally: &mut Tally,
+    identity: &Identity,
+    action: &str,
+    path: &Path,
+    answer: &Value,
+    real: &str,
+    seed: u64,
+) {
+    let verdict = answer["verdict"].as_str().expect("there is a verdict");
+    let is_right = match verdict {
+        "allowed" => real == "done",
+        "denied" => answer["blockers"][0]["error"] == real,
+        _ => {
+            tally.unknown += 1;
+            say(&format!("not judged: {}", answer["unjudged"]));
+            true
+        }
+    };
+    let kind = if verdict == "denied" {
+        format!(
+            "{action} denied by {}",
+            answer["blockers"][0]["rule"].as_str().unwrap_or("nothing")
+        )
+    } else {
+        format!("{action} {verdict}")
+    };
+    *tally.answers.entry(kind).or_default() += 1;
+    if !is_right {
+        tally.wrong += 1;
+        if tally.wrong <= 10 {
+            say(&format!(
+                "WRONG in tree {seed}: {} {action} {}\n  kernel: {real}\n  answer: {verdict} {}\n  last step: {}",
+                identity.name,
+                path.display(),
+                answer["blockers"],
+                answer["steps"]
+                    .as_array()
+                    .and_then(|steps| steps.last())
+                    .unwrap_or(&Value::Null)
+            ));
+        }
+    }
+}
+
+/// Runs the commands that the program suggests, and checks that they are enough,
+/// and that nobody else gained or lost anything.
+fn repair(tree: &Tree, workers: &mut [Worker], random: &mut Random, tally: &mut Tally, seed: u64) {
+    const REPAIRS: usize = 6;
+    for _ in 0..REPAIRS {
+        let chosen = random.below(workers.len());
+        let action = ACTIONS[random.below(ACTIONS.len())];
+        let path = tree.random_path(random, action == "create");
+        let identity = workers[chosen].identity.clone();
+        if identity.options.is_empty() {
+            continue;
+        }
+        let answer = ask(&identity, action, &[path.clone()], None).remove(0);
+        let fixes = answer["fixes"].as_array().expect("there is a list");
+        let commands: Vec<Vec<&str>> = fixes
+            .iter()
+            .filter_map(|fix| fix["command"].as_array())
+            .map(|words| words.iter().filter_map(Value::as_str).collect())
+            .collect();
+        let is_whole = commands.len() == fixes.len() && !commands.is_empty();
+        let blockers = answer["blockers"].as_array().expect("there is a list");
+        let can_be_fixed = blockers.iter().all(|blocker| {
+            matches!(
+                blocker["rule"].as_str(),
+                Some(
+                    "mode"
+                        | "access-list"
+                        | "immutable"
+                        | "append-only"
+                        | "no-execute-bit"
+                        | "read-only-mount"
+                        | "sticky"
+                )
+            )
+        });
+        if !is_whole || !can_be_fixed {
+            continue;
+        }
+        let is_for_one = fixes.iter().all(|fix| fix["opens_to"].is_null());
+        let before = is_for_one.then(|| tree.survey(workers, chosen));
+        for command in &commands {
+            let status = Command::new(command[0])
+                .args(&command[1..])
+                .status()
+                .expect("the command runs");
+            if !status.success() {
+                say(&format!("WRONG in tree {seed}: {command:?} failed"));
+                tally.wrong += 1;
+            }
+        }
+        tally.fixes += 1;
+        let real = tree.attempt(&mut workers[chosen], action, &path);
+        if real != "done" {
+            tally.wrong += 1;
+            say(&format!(
+                "WRONG in tree {seed}: {} still gets {real} for {action} {} after {commands:?}",
+                identity.name,
+                path.display()
+            ));
+        }
+        if let Some(before) = before {
+            let after = tree.survey(workers, chosen);
+            for (known, now) in before.iter().zip(&after) {
+                if known.lost_or_gained(now) {
+                    tally.wrong += 1;
+                    say(&format!(
+                        "WRONG in tree {seed}: {commands:?} changed {known:?} to {now:?}"
+                    ));
+                }
+            }
+        }
+        tree.restore();
+    }
+}
+
+/// What one other user can do with one file.
+#[derive(Debug, PartialEq, Eq)]
+struct Finding {
+    user: String,
+    path: PathBuf,
+    results: Vec<String>,
+    /// The empty mask of the list let the bits for others count, which ends with
+    /// any entry that is added.
+    had_empty_mask: bool,
+}
+
+impl Finding {
+    fn lost_or_gained(&self, now: &Self) -> bool {
+        self.results
+            .iter()
+            .zip(&now.results)
+            .any(|(old, new)| old != new && !(self.had_empty_mask && new != "done"))
+    }
+}
+
+impl Tree {
+    /// Everything that everybody but one user can do.
+    fn survey(&self, workers: &mut [Worker], except: usize) -> Vec<Finding> {
+        let mut findings = Vec::new();
+        for (place, worker) in workers.iter_mut().enumerate() {
+            // Whoever may do everything gains the execution of a file as soon as
+            // anybody has it.
+            if place == except || worker.identity.uid == 0 || worker.identity.options.is_empty() {
+                continue;
+            }
+            for path in self.paths() {
+                findings.push(Finding {
+                    user: worker.identity.name.clone(),
+                    results: [Task::AskRead, Task::AskWrite, Task::AskExecute]
+                        .into_iter()
+                        .map(|task| worker.run(task, &path))
+                        .collect(),
+                    had_empty_mask: self.has_empty_mask(&path),
+                    path,
+                });
+            }
+        }
+        findings
+    }
+}
