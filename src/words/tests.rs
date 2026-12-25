@@ -159,6 +159,10 @@ fn every_permission_has_a_sentence() {
             answer: Answer::Allowed(basis),
         };
         lines.extend(words.step(&step));
+        if lines.len() == 1 {
+            let own = node(kind, 0o640, BOB, DEV);
+            lines.extend(words.step(&Step { node: own, ..step }));
+        }
     }
     insta::assert_snapshot!(told(lines));
 }

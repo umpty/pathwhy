@@ -2,6 +2,7 @@
 source: src/words/tests.rs
 expression: told(lines)
 ---
+reading /srv/f takes r. everybody counts as its owner there, who has -w-
 reading /srv/f takes r. bob is its owner, who has -w-
 listing /srv/f takes r. bob is in its group dev, which has --x
 entering /srv/f takes x. bob is neither its owner ann nor in its group dev, and others have ---

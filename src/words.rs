@@ -116,6 +116,12 @@ impl<N: Names> Words<'_, N> {
             Basis::Mode {
                 class: Class::Owner,
                 has,
+            } if node.uid != self.subject.uid => {
+                format!("everybody counts as its owner there, who has {has}")
+            }
+            Basis::Mode {
+                class: Class::Owner,
+                has,
             } => format!("{who} is its owner, who has {has}"),
             Basis::Mode {
                 class: Class::Group,
