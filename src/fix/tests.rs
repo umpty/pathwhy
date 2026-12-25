@@ -1,0 +1,417 @@
+use proptest::prelude::*;
+
+use super::*;
+use crate::judge::{Action, Verdict};
+use crate::node::Flags;
+use crate::sample::{ANN, BOB, DEV, LINUX, Machine, OPS, root, user};
+use crate::words::Words;
+
+/// The commands and the advice, as they are printed.
+fn told(machine: &Machine, subject: &Subject, action: Action, path: &str) -> Vec<String> {
+    let words = Words {
+        names: machine,
+        subject,
+        platform: machine.platform,
+    };
+    machine
+        .remedies(subject, action, path)
+        .iter()
+        .map(|remedy| match remedy {
+            Remedy::Change(change) => {
+                let command = words.command(change).expect("everybody here has a name");
+                let command: Vec<String> = command.iter().map(crate::quote::shell).collect();
+                command.join(" ")
+            }
+            Remedy::Advice(advice) => words.advice(advice),
+        })
+        .collect()
+}
+
+fn bob() -> Subject {
+    user(BOB, &[OPS])
+}
+
+fn entry(tag: Tag, bits: u32) -> PosixEntry {
+    PosixEntry {
+        tag,
+        perm: Perm::from_bits(bits),
+    }
+}
+
+#[test]
+fn an_owner_opens_only_to_the_owner() {
+    let mut machine = Machine::new(LINUX);
+    machine.file("/srv/f", 0o077, BOB, OPS);
+    assert_eq!(
+        told(&machine, &bob(), Action::Read, "/srv/f"),
+        ["chmod u+r /srv/f"]
+    );
+    machine.platform = Platform::MacOs;
+    assert_eq!(
+        told(&machine, &bob(), Action::Write, "/srv/f"),
+        ["chmod u+w /srv/f"]
+    );
+}
+
+#[test]
+fn every_closed_place_gets_one_change() {
+    let mut machine = Machine::new(LINUX);
+    machine.directory("/srv/a", 0o750, ANN, DEV);
+    machine.directory("/srv/a/box", 0o700, ANN, DEV);
+    assert_eq!(
+        told(&machine, &bob(), Action::Create, "/srv/a/box/new"),
+        [
+            "setfacl -m u:bob:--x /srv/a",
+            "setfacl -m u:bob:-wx /srv/a/box"
+        ]
+    );
+}
+
+#[test]
+fn a_new_entry_keeps_what_the_user_had() {
+    let mut machine = Machine::new(LINUX);
+    machine.file("/srv/f", 0o644, ANN, DEV);
+    assert_eq!(
+        told(&machine, &bob(), Action::Write, "/srv/f"),
+        ["setfacl -m u:bob:rw- /srv/f"]
+    );
+}
+
+#[test]
+fn a_wider_mask_gives_nothing_to_others() {
+    let mut machine = Machine::new(LINUX);
+    let file = machine.file("/srv/f", 0o640, ANN, DEV);
+    file.list = AccessList::Posix(vec![
+        entry(Tag::Owner, 6),
+        entry(Tag::OwningGroup, 4),
+        entry(Tag::Group(DEV), 6),
+        entry(Tag::Group(OPS), 5),
+        entry(Tag::Mask, 4),
+        entry(Tag::Other, 0),
+    ]);
+    assert_eq!(
+        told(&machine, &user(BOB, &[]), Action::Write, "/srv/f"),
+        ["setfacl -m u:bob:-w-,g:dev:r--,m::rw- /srv/f"]
+    );
+}
+
+#[test]
+fn names_that_setfacl_misreads_are_given_as_numbers() {
+    let mut machine = Machine::new(LINUX);
+    machine.file("/srv/f", 0o600, ANN, DEV);
+    assert_eq!(
+        told(&machine, &user(4242, &[]), Action::Read, "/srv/f"),
+        ["setfacl -m u:4242:r-- /srv/f"]
+    );
+}
+
+#[test]
+fn a_file_system_without_lists_is_opened_to_a_group_at_most() {
+    let mut machine = Machine::new(LINUX);
+    machine.file("/srv/f", 0o600, ANN, DEV).list = AccessList::Unsupported;
+    assert_eq!(
+        told(&machine, &user(BOB, &[DEV]), Action::Read, "/srv/f"),
+        ["chmod g+r /srv/f"]
+    );
+    assert_eq!(
+        told(&machine, &bob(), Action::Read, "/srv/f"),
+        ["none for bob alone: / has no access lists. Give /srv/f to a group they share"]
+    );
+    machine.mount("/srv", |mount| mount.kind = "vfat".to_owned());
+    assert_eq!(
+        told(&machine, &bob(), Action::Read, "/srv/f"),
+        ["mount /srv with other options: vfat stores no owner or mode"]
+    );
+}
+
+#[test]
+fn flags_and_mounts_are_lifted_and_put_back() {
+    let mut machine = Machine::new(LINUX);
+    machine.directory("/srv/m", 0o755, 0, 0);
+    machine.file("/srv/m/f", 0o600, ANN, DEV).flags.immutable = Some("-i");
+    machine.mount("/srv/m", |mount| {
+        mount.is_read_only = true;
+        mount.no_exec = true;
+        mount.no_setuid = true;
+        mount.no_devices = true;
+    });
+    assert_eq!(
+        told(&machine, &bob(), Action::Read, "/srv/m/f"),
+        [
+            "mount -o remount,bind,rw,nosuid,nodev,noexec /srv/m",
+            "chattr -i /srv/m/f",
+            "setfacl -m u:bob:r-- /srv/m/f",
+            "chattr +i /srv/m/f",
+            "mount -o remount,bind,ro,nosuid,nodev,noexec /srv/m",
+        ]
+    );
+    assert_eq!(
+        told(&machine, &bob(), Action::Write, "/srv/m/f"),
+        [
+            "mount -o remount,bind,rw,nosuid,nodev,noexec /srv/m",
+            "chattr -i /srv/m/f",
+            "setfacl -m u:bob:-w- /srv/m/f",
+        ]
+    );
+    machine.mount("/srv/m", |mount| mount.is_read_only_everywhere = true);
+    machine.file("/srv/m/log", 0o666, ANN, DEV);
+    machine.mount("/srv/m", |mount| mount.is_read_only_everywhere = true);
+    assert_eq!(
+        told(&machine, &bob(), Action::Write, "/srv/m/log"),
+        ["mount -o remount,rw /srv/m"]
+    );
+}
+
+#[test]
+fn nothing_is_opened_when_that_does_not_help() {
+    let mut machine = Machine::new(LINUX);
+    machine.directory("/srv/image", 0o755, 0, 0);
+    machine.file("/srv/image/f", 0o600, ANN, DEV);
+    machine.mount("/srv/image", |mount| {
+        mount.kind = "squashfs".to_owned();
+        mount.is_read_only_everywhere = true;
+    });
+    for action in [Action::Read, Action::Write] {
+        assert_eq!(
+            told(&machine, &bob(), action, "/srv/image/f"),
+            ["none: /srv/image cannot be written"]
+        );
+    }
+    machine.directory("/srv/box", 0o1777, 0, 0);
+    machine.file("/srv/box/f", 0o666, ANN, DEV);
+    assert_eq!(
+        told(&machine, &bob(), Action::Delete, "/srv/box/f"),
+        ["remove /srv/box/f as ann or root"]
+    );
+    machine.file("/srv/box/root", 0o666, 0, 0);
+    assert_eq!(
+        told(&machine, &bob(), Action::Delete, "/srv/box/root"),
+        ["remove /srv/box/root as root"]
+    );
+    assert_eq!(
+        told(&machine, &bob(), Action::Read, "/srv/gone"),
+        Vec::<String>::new()
+    );
+}
+
+#[test]
+fn advises_where_a_command_would_open_too_much() {
+    let mut machine = Machine::new(LINUX);
+    machine.directory("/srv/data", 0o755, 0, 0);
+    machine.file("/srv/data/run", 0o755, 0, 0);
+    machine.mount("/srv/data", |mount| mount.no_exec = true);
+    assert_eq!(
+        told(&machine, &bob(), Action::Execute, "/srv/data/run"),
+        ["copy it out of /srv/data and execute that"]
+    );
+    machine.directory("/tmp", 0o1777, 0, 0);
+    machine.file("/srv/f", 0o600, ANN, DEV);
+    machine.link("/tmp/f", "/srv/f", ANN);
+    assert_eq!(
+        told(&machine, &bob(), Action::Read, "/tmp/f"),
+        [
+            "use the path that /tmp/f leads to",
+            "setfacl -m u:bob:r-- /srv/f"
+        ]
+    );
+}
+
+#[test]
+fn root_gets_an_execute_bit_that_opens_the_least() {
+    let mut machine = Machine::new(LINUX);
+    machine.file("/srv/own", 0o644, 0, 0);
+    machine.file("/srv/other", 0o644, ANN, DEV);
+    assert_eq!(
+        told(&machine, &root(), Action::Execute, "/srv/own"),
+        ["chmod u+x /srv/own"]
+    );
+    assert_eq!(
+        told(&machine, &root(), Action::Execute, "/srv/other"),
+        ["setfacl -m u:root:r-x /srv/other"]
+    );
+    machine.platform = Platform::MacOs;
+    assert_eq!(
+        told(&machine, &bob(), Action::Execute, "/srv/other"),
+        [
+            "chmod u+x /srv/other",
+            "chmod +a 'user:bob allow execute' /srv/other"
+        ]
+    );
+    assert_eq!(
+        told(&machine, &root(), Action::Execute, "/srv/other"),
+        ["chmod u+x /srv/other"]
+    );
+}
+
+#[test]
+fn macos_gets_entries_of_its_own_kind() {
+    use crate::acl::{Ace, Who};
+    let mut machine = Machine::new(Platform::MacOs);
+    machine.directory("/srv/d", 0o1777, ANN, DEV);
+    machine.file("/srv/d/f", 0o600, ANN, DEV);
+    let denied = Ace {
+        who: Who::Group(OPS),
+        allows: false,
+        rights: vec![Right::Read, Right::Delete],
+        only_inherited: false,
+    };
+    machine.file("/srv/d/g", 0o644, ANN, DEV).list = AccessList::Extended(vec![denied]);
+    machine.directory("/srv/e", 0o700, ANN, DEV);
+    machine.file("/srv/e/fixed", 0o600, ANN, DEV).flags = Flags {
+        immutable: Some("nouchg,noschg"),
+        ..Flags::default()
+    };
+    machine.mount("/srv/e", |mount| mount.is_read_only = true);
+    for (action, path, expected) in [
+        (
+            Action::Read,
+            "/srv/d/f",
+            &["chmod +a 'user:bob allow read' /srv/d/f"][..],
+        ),
+        (
+            Action::Delete,
+            "/srv/d/f",
+            &["chmod +a 'user:bob allow delete' /srv/d/f"],
+        ),
+        (
+            Action::Read,
+            "/srv/d/g",
+            &["chmod '+a#' 0 'user:bob allow read' /srv/d/g"],
+        ),
+        (
+            Action::Delete,
+            "/srv/d/g",
+            &["chmod '+a#' 0 'user:bob allow delete' /srv/d/g"],
+        ),
+        (
+            Action::Create,
+            "/srv/e/new/",
+            &[
+                "mount -u -w /srv/e",
+                "chmod +a 'user:bob allow search,add_subdirectory' /srv/e",
+            ],
+        ),
+        (
+            Action::Read,
+            "/srv/e/fixed",
+            &[
+                "mount -u -w /srv/e",
+                "chmod +a 'user:bob allow search' /srv/e",
+                "chflags nouchg,noschg /srv/e/fixed",
+                "chmod +a 'user:bob allow read' /srv/e/fixed",
+                "chflags uchg,schg /srv/e/fixed",
+                "mount -u -r /srv/e",
+            ],
+        ),
+    ] {
+        assert_eq!(
+            told(&machine, &bob(), action, path),
+            expected,
+            "{action:?} {path}"
+        );
+    }
+}
+
+#[derive(Debug, Clone)]
+struct Protection {
+    mode: u32,
+    owner: u32,
+    group: u32,
+    entries: Vec<PosixEntry>,
+}
+
+fn protection() -> impl Strategy<Value = Protection> {
+    let people = &[ANN, BOB, 1003];
+    let groups = &[DEV, OPS, 70];
+    let named = proptest::collection::vec(0..8_u32, 7);
+    (
+        0..0o1000_u32,
+        proptest::sample::select(people),
+        proptest::sample::select(groups),
+        proptest::option::of((named, 0..64_u32)),
+    )
+        .prop_map(move |(mode, owner, group, list)| {
+            let mut entries = Vec::new();
+            if let Some((bits, chosen)) = list {
+                let named = people
+                    .map(Tag::User)
+                    .into_iter()
+                    .chain(groups.map(Tag::Group));
+                entries.extend([
+                    entry(Tag::Owner, mode >> 6),
+                    entry(Tag::OwningGroup, bits[6]),
+                ]);
+                entries.extend(
+                    named
+                        .enumerate()
+                        .filter(|(place, _)| chosen >> place & 1 == 1)
+                        .map(|(place, tag)| entry(tag, bits[place])),
+                );
+                entries.extend([entry(Tag::Mask, mode >> 3), entry(Tag::Other, mode)]);
+            }
+            Protection {
+                mode,
+                owner,
+                group,
+                entries,
+            }
+        })
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(500))]
+
+    #[test]
+    fn a_fix_is_enough_and_opens_nothing_else(
+        places in proptest::collection::vec(protection(), 3),
+        action in proptest::sample::select(&[
+            Action::Read, Action::Write, Action::Execute, Action::Create,
+        ][..]),
+        groups in proptest::sample::subsequence(vec![DEV, OPS, 70], 0..3),
+    ) {
+        let mut machine = Machine::new(LINUX);
+        let paths = ["/srv/a", "/srv/a/b", "/srv/a/b/f"];
+        for (place, path) in places.iter().zip(paths) {
+            let node = if path.ends_with('f') {
+                machine.file(path, place.mode, place.owner, place.group)
+            } else {
+                machine.directory(path, place.mode, place.owner, place.group)
+            };
+            if !place.entries.is_empty() {
+                node.list = AccessList::Posix(place.entries.clone());
+            }
+        }
+        let had_empty_mask = places
+            .iter()
+            .any(|place| !place.entries.is_empty() && place.mode & 0o070 == 0);
+        let subject = user(BOB, &groups);
+        let path = if action == Action::Create { "/srv/a/b/new" } else { "/srv/a/b/f" };
+        let others: Vec<Subject> = [ANN, 1003, 1004]
+            .into_iter()
+            .flat_map(|uid| [vec![], vec![DEV], vec![OPS, 70], vec![DEV, OPS, 70]]
+                .map(|groups| user(uid, &groups)))
+            .collect();
+        let survey = |machine: &Machine| -> Vec<Verdict> {
+            let mut verdicts = Vec::new();
+            for other in &others {
+                for path in paths {
+                    for action in [Action::Read, Action::Write, Action::Execute] {
+                        verdicts.push(machine.judge(other, action, path).verdict());
+                    }
+                }
+            }
+            verdicts
+        };
+        let before = survey(&machine);
+        for remedy in machine.remedies(&subject, action, path) {
+            let Remedy::Change(change) = remedy else {
+                panic!("every file here can be opened, and got {remedy:?}");
+            };
+            machine.apply(&change);
+        }
+        prop_assert_eq!(machine.judge(&subject, action, path).verdict(), Verdict::Allowed);
+        for (old, new) in before.iter().zip(survey(&machine)) {
+            prop_assert!(*old == new || had_empty_mask && new == Verdict::Denied);
+        }
+    }
+}

@@ -1,0 +1,25 @@
+---
+source: src/words/tests.rs
+expression: "told(rules.iter().map(|rule|\nformat!(\"{}: {}\", rule.name(),\nwords.rule(Path::new(\"/srv/box/f\"), None, rule))))"
+---
+no-execute-bit: /srv/box/f has no execute bit, and without one nobody can execute it
+sticky: /srv/box is sticky, so only ann, bob or root may remove /srv/box/f
+sticky: /srv/box is sticky, so only root may remove /srv/box/f
+immutable: /srv/box/f has the immutable flag, which stops everybody
+append-only: /srv/box/f has the append-only flag, so nothing in it can be changed or removed
+read-only-mount: /srv/m is mounted read-only
+noexec-mount: /srv/m is mounted noexec
+nodev-mount: /srv/m is mounted nodev, and /srv/box/f is a device
+protected-symlink: /srv/box/f is a link of ann in a sticky directory that everybody can write to, and fs.protected_symlinks lets only its owner follow it
+private-mount: /srv/m is a fuse.sshfs mount of ann, who did not allow others
+missing: /srv/box/f does not exist
+not-a-directory: /srv/box/f is a pipe and not a directory
+too-many-symlinks: /srv/box/f leads through too many links
+name-too-long: the path or a name in it is too long
+exists: /srv/box/f exists already, as a link
+not-empty: /srv/box/f is a directory with entries
+mount-point: a file system is mounted on /srv/box/f
+no-name: the path ends in no name that can be removed
+not-executable: /srv/box/f is a socket
+socket: /srv/box/f is a socket, which is not opened. Connecting to it takes write
+unexplained: the kernel refuses it at /srv/box/f, and no rule that can be judged here explains that

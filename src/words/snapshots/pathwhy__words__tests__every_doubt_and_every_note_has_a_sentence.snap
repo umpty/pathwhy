@@ -1,0 +1,21 @@
+---
+source: src/words/tests.rs
+expression: told(doubts.chain(notes.iter().map(note)))
+---
+security-module: AppArmor confines the process with docker-default
+security-module: SELinux is enforcing a policy of its own
+file-system: /srv/m is of type nfs4, and its server decides
+file-system: /srv/m is of type proc, and it has rules of its own
+user-namespace: whether the capabilities of process 812 (root) count for /srv/f depends on a user namespace
+hidden: you may not look at /srv/f. Try again as root
+failed: cannot look at /srv/f: Input/output error
+maybe-script: you may not read /srv/f, and if it is a script, its interpreter has a say
+kernel-link: /srv/f leads somewhere else for every process
+access-list: the access list of /srv/f cannot be read in full
+privacy-protection: /srv/f is under the privacy protection of macOS, which decides per program
+integrity-protection: /srv/f is under the system integrity protection of macOS
+sandbox: a process on macOS can have a sandbox
+/srv/f is a script, which /bin/sh has to read
+fs.protected_regular refuses to open /srv/f with O_CREAT, as > in a shell does
+the kernel was asked, and allows what could not be judged
+a program with an AppArmor profile can be refused more

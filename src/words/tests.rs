@@ -1,0 +1,294 @@
+use std::rc::Rc;
+
+use super::*;
+use crate::acl::Ace;
+use crate::perm::Perm;
+use crate::sample::{ANN, BOB, DEV, LINUX, Machine, OPS, RW, node, root, user};
+use crate::subject::Capability;
+
+fn mount(kind: &str) -> Rc<Mount> {
+    Rc::new(Mount {
+        point: "/srv/m".into(),
+        kind: kind.to_owned(),
+        enforcement: Enforcement::Server,
+        ..Mount::default()
+    })
+}
+
+/// One sentence per line.
+fn told(sentences: impl IntoIterator<Item = String>) -> String {
+    sentences.into_iter().collect::<Vec<_>>().join("\n")
+}
+
+#[test]
+fn every_rule_has_a_sentence() {
+    let machine = Machine::new(LINUX);
+    let words = Words {
+        names: &machine,
+        subject: &user(BOB, &[OPS]),
+        platform: LINUX,
+    };
+    let rules = [
+        Rule::NoExecuteBit,
+        Rule::Sticky {
+            owner: ANN,
+            directory_owner: BOB,
+        },
+        Rule::Sticky {
+            owner: 0,
+            directory_owner: 0,
+        },
+        Rule::Immutable { cleared_by: "-i" },
+        Rule::AppendOnly { cleared_by: "-a" },
+        Rule::ReadOnly(mount("ext4")),
+        Rule::NoExec(mount("ext4")),
+        Rule::NoDevices(mount("ext4")),
+        Rule::ProtectedLink { owner: ANN },
+        Rule::Private {
+            owner: ANN,
+            mount: mount("fuse.sshfs"),
+        },
+        Rule::Missing,
+        Rule::NotDirectory(Kind::Pipe),
+        Rule::TooManyLinks,
+        Rule::TooLong,
+        Rule::Exists(Kind::Link),
+        Rule::NotEmpty,
+        Rule::MountPoint,
+        Rule::NoName,
+        Rule::NotExecutable(Kind::Socket),
+        Rule::NotOpened,
+        Rule::Unexplained,
+    ];
+    insta::assert_snapshot!(told(rules.iter().map(|rule| format!(
+        "{}: {}",
+        rule.name(),
+        words.rule(Path::new("/srv/box/f"), None, rule)
+    ))));
+}
+
+#[test]
+fn every_permission_has_a_sentence() {
+    let machine = Machine::new(LINUX);
+    let subject = user(BOB, &[OPS]);
+    let mut lines = Vec::new();
+    let entry = |tag, has, left| Basis::Entry { tag, has, left };
+    let ace = |who, allows| Basis::Ace {
+        place: 2,
+        ace: Ace {
+            who,
+            allows,
+            rights: Vec::new(),
+            only_inherited: false,
+        },
+    };
+    let mode = |class, has| Basis::Mode { class, has };
+    for (platform, kind, purpose, basis) in [
+        (LINUX, Kind::File, Use::Read, mode(Class::Owner, Perm::W)),
+        (
+            LINUX,
+            Kind::Directory,
+            Use::Read,
+            mode(Class::Group, Perm::X),
+        ),
+        (
+            LINUX,
+            Kind::Directory,
+            Use::Enter,
+            mode(Class::Others, Perm::NONE),
+        ),
+        (
+            LINUX,
+            Kind::File,
+            Use::Write,
+            entry(Tag::User(BOB), RW, Perm::R),
+        ),
+        (
+            LINUX,
+            Kind::File,
+            Use::Execute,
+            entry(Tag::Group(OPS), RW, RW),
+        ),
+        (
+            LINUX,
+            Kind::Directory,
+            Use::AddFile,
+            entry(Tag::OwningGroup, RW, RW),
+        ),
+        (LINUX, Kind::Directory, Use::Remove, Basis::Groups),
+        (
+            LINUX,
+            Kind::File,
+            Use::Read,
+            Basis::Capability(Capability::DacReadSearch),
+        ),
+        (
+            Platform::MacOs,
+            Kind::Directory,
+            Use::AddDirectory,
+            ace(Who::User(BOB), true),
+        ),
+        (
+            Platform::MacOs,
+            Kind::File,
+            Use::Read,
+            ace(Who::Group(77), false),
+        ),
+        (
+            Platform::MacOs,
+            Kind::File,
+            Use::Read,
+            ace(Who::Unknown, false),
+        ),
+        (Platform::MacOs, Kind::File, Use::Read, Basis::Superuser),
+    ] {
+        let words = Words {
+            names: &machine,
+            subject: &subject,
+            platform,
+        };
+        let step = Step {
+            path: "/srv/f".into(),
+            node: node(kind, 0o640, ANN, DEV),
+            purpose,
+            answer: Answer::Allowed(basis),
+        };
+        lines.extend(words.step(&step));
+    }
+    insta::assert_snapshot!(told(lines));
+}
+
+#[test]
+fn every_doubt_and_every_note_has_a_sentence() {
+    let machine = Machine::new(LINUX);
+    let subject = Subject {
+        origin: Origin::Process(812),
+        ..root()
+    };
+    let words = Words {
+        names: &machine,
+        subject: &subject,
+        platform: LINUX,
+    };
+    let path = || "/srv/f".into();
+    let own = Mount {
+        enforcement: Enforcement::Own,
+        ..Mount::clone(&mount("proc"))
+    };
+    let doubts = [
+        Doubt::SecurityModule {
+            name: "AppArmor",
+            profile: Some("docker-default".to_owned()),
+        },
+        Doubt::SecurityModule {
+            name: "SELinux",
+            profile: None,
+        },
+        Doubt::FileSystem(mount("nfs4")),
+        Doubt::FileSystem(Rc::new(own)),
+        Doubt::UserNamespace(path()),
+        Doubt::Hidden(path()),
+        Doubt::Failed {
+            path: path(),
+            message: "Input/output error".to_owned(),
+        },
+        Doubt::MaybeScript(path()),
+        Doubt::KernelLink(path()),
+        Doubt::AccessList(path()),
+        Doubt::Privacy(path()),
+        Doubt::Integrity(path()),
+        Doubt::Sandbox,
+    ];
+    let notes = [
+        Note::Interpreter {
+            script: path(),
+            program: "/bin/sh".into(),
+        },
+        Note::ProtectedFile {
+            path: path(),
+            setting: "fs.protected_regular",
+        },
+        Note::KernelAgrees,
+        Note::Profiles,
+    ];
+    let doubts = doubts
+        .iter()
+        .map(|doubt| format!("{}: {}", doubt.name(), words.doubt(doubt)));
+    insta::assert_snapshot!(told(doubts.chain(notes.iter().map(note))));
+}
+
+#[test]
+fn every_advice_has_a_sentence() {
+    let machine = Machine::new(LINUX);
+    let subject = user(BOB, &[OPS]);
+    let mut lines = Vec::new();
+    for origin in [Origin::Caller, Origin::Process(812)] {
+        let subject = Subject {
+            origin,
+            ..subject.clone()
+        };
+        let words = Words {
+            names: &machine,
+            subject: &subject,
+            platform: LINUX,
+        };
+        lines.push(words.advice(&Advice::NewSession {
+            groups: vec![DEV, OPS],
+        }));
+    }
+    let words = Words {
+        names: &machine,
+        subject: &subject,
+        platform: LINUX,
+    };
+    let path = || "/srv/f".into();
+    lines.extend(
+        [
+            Advice::RunAs {
+                path: path(),
+                uids: vec![ANN, 4242, 0],
+            },
+            Advice::NoLists {
+                path: path(),
+                mount: mount("ext2"),
+            },
+            Advice::MountOptions(mount("vfat")),
+            Advice::NeverWritten(mount("squashfs")),
+            Advice::ExecuteElsewhere(mount("ext4")),
+            Advice::AllowOthers(mount("fuse.sshfs")),
+            Advice::AvoidLink(path()),
+        ]
+        .iter()
+        .map(|advice| words.advice(advice)),
+    );
+    insta::assert_snapshot!(told(lines));
+}
+
+#[test]
+fn tells_who_else_gains() {
+    let machine = Machine::new(LINUX);
+    let words = Words {
+        names: &machine,
+        subject: &user(BOB, &[OPS]),
+        platform: LINUX,
+    };
+    let mode = |class| Change::Mode {
+        path: "/srv/f".into(),
+        class,
+        gid: DEV,
+        add: Perm::R,
+    };
+    let gains = |change: &Change| words.others_who_gain(change);
+    assert_eq!(gains(&mode(Class::Owner)), None);
+    assert_eq!(gains(&mode(Class::Group)).as_deref(), Some("group dev"));
+    let remount = |is_back| Change::Remount {
+        mount: mount("ext4"),
+        is_back,
+        platform: LINUX,
+    };
+    assert_eq!(
+        gains(&remount(false)).as_deref(),
+        Some("everybody whom the mode lets")
+    );
+    assert_eq!(gains(&remount(true)), None);
+}

@@ -1,0 +1,16 @@
+---
+source: src/words/tests.rs
+expression: told(lines)
+---
+reading /srv/f takes r. bob is its owner, who has -w-
+listing /srv/f takes r. bob is in its group dev, which has --x
+entering /srv/f takes x. bob is neither its owner ann nor in its group dev, and others have ---
+writing to /srv/f takes w. its access list gives user bob rw-, of which its mask leaves r--
+executing /srv/f takes x. its access list gives group ops rw-
+making a file in /srv/f takes w and x. its access list gives its group dev rw-
+removing a name from /srv/f takes w and x. no entry of its access list for a group of bob gives all of that
+reading /srv/f takes r. bob has CAP_DAC_READ_SEARCH, which overrides its mode
+making a directory in /srv/f takes w. entry 2 of its access list allows it to user bob
+reading /srv/f takes r. entry 2 of its access list denies it to group gid 77
+reading /srv/f takes r. entry 2 of its access list denies it to an unknown account
+reading /srv/f takes r. bob is the superuser
