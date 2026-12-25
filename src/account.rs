@@ -61,6 +61,10 @@ pub fn find_group(group: &str) -> Result<u32, Unknown> {
 
 /// The groups of the account with this number, or none when there is no account.
 pub fn groups_of_user(uid: u32) -> Vec<u32> {
+    if cfg!(target_os = "macos") {
+        // Its `id` takes a number, and finding the name first takes as long again.
+        return groups_of(&uid.to_string()).unwrap_or_default();
+    }
     user_name(uid)
         .and_then(|name| groups_of(&name))
         .unwrap_or_default()
