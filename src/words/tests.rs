@@ -430,3 +430,32 @@ fn an_owner_without_a_number_is_not_called_nobody() {
          number here), and others have ---"
     );
 }
+
+#[test]
+fn the_reason_is_about_the_file_that_was_asked_about() {
+    let mut machine = Machine::new(LINUX);
+    machine.file("/srv/sh", 0o755, 0, 0);
+    machine.script("/srv/script", "/srv/sh", 0o755);
+    machine.file("/srv/f", 0o644, 0, 0);
+    let subject = user(BOB, &[OPS]);
+    let words = Words {
+        names: &machine,
+        subject: &subject,
+        platform: LINUX,
+        root: machine.root(),
+    };
+    for (action, path, expected) in [
+        (
+            Action::Execute,
+            "/srv/script",
+            "executing /srv/script takes x",
+        ),
+        (Action::Read, "/srv/f", "reading /srv/f takes r"),
+        (Action::Execute, "/srv", "entering /srv takes x"),
+    ] {
+        let reason = words
+            .reason(&machine.judge(&subject, action, path))
+            .unwrap();
+        assert!(reason.starts_with(expected), "{path}");
+    }
+}
