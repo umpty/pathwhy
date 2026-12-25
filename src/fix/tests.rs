@@ -274,6 +274,7 @@ fn macos_gets_entries_of_its_own_kind() {
         allows: false,
         rights: vec![Right::Read, Right::Delete],
         only_inherited: false,
+        is_inherited: false,
     };
     machine.file("/srv/d/g", 0o644, ANN, DEV).list = AccessList::Extended(vec![denied]);
     machine.directory("/srv/e", 0o700, ANN, DEV);
@@ -330,6 +331,31 @@ fn macos_gets_entries_of_its_own_kind() {
             "{action:?} {path}"
         );
     }
+}
+
+#[test]
+fn macos_gets_a_place_where_chmod_would_ask_for_one() {
+    use crate::acl::{Ace, Who};
+    let mut machine = Machine::new(Platform::MacOs);
+    machine.directory("/srv/d", 0o1777, ANN, DEV);
+    machine.link("/srv/d/link", "/gone", ANN);
+    let ace = |allows| Ace {
+        who: Who::User(ANN),
+        allows,
+        rights: vec![Right::Write],
+        only_inherited: false,
+        is_inherited: false,
+    };
+    let disordered = AccessList::Extended(vec![ace(true), ace(false)]);
+    machine.file("/srv/d/f", 0o600, ANN, DEV).list = disordered;
+    assert_eq!(
+        told(&machine, &bob(), Action::Read, "/srv/d/f"),
+        ["chmod '+a#' 0 'user:bob allow read' /srv/d/f"]
+    );
+    assert_eq!(
+        told(&machine, &bob(), Action::Delete, "/srv/d/link"),
+        ["chmod -h +a 'user:bob allow delete' /srv/d/link"]
+    );
 }
 
 #[derive(Debug, Clone)]

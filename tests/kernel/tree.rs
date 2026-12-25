@@ -176,6 +176,9 @@ impl Tree {
         if random.one_in(8) {
             path.push("");
         }
+        if cfg!(target_os = "macos") && walks_through_a_file(&path) {
+            return self.random_path(random, is_new);
+        }
         path
     }
 
@@ -242,8 +245,17 @@ impl Tree {
         if answer == "done" {
             let item = item.expect("only what is in the tree can be deleted");
             self.free();
+            let parent = item.path.parent().and_then(|parent| self.item(parent));
+            if let Some(parent) = parent {
+                // What is made in it would inherit from its list.
+                system::set_flags(&parent.path, system::Flags::default());
+                system::clear_list(&parent.path);
+            }
             item.make();
             item.protect();
+            if let Some(parent) = parent {
+                parent.protect();
+            }
             self.restrict();
         }
         answer
@@ -272,6 +284,16 @@ impl Tree {
         }
         fs::remove_dir_all(&self.root).expect("root may do that");
     }
+}
+
+/// Whether a slash follows something that is no directory. Whether macOS refuses
+/// that depends on what its name cache holds at the moment.
+fn walks_through_a_file(path: &Path) -> bool {
+    let bytes = path.as_os_str().as_bytes();
+    let slashes = (1..bytes.len()).filter(|place| bytes[*place] == b'/');
+    slashes
+        .map(|end| Path::new(OsStr::from_bytes(&bytes[..end])))
+        .any(|before| before.metadata().is_ok_and(|found| !found.is_dir()))
 }
 
 fn ends_in_slash(path: &Path) -> bool {

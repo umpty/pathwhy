@@ -149,6 +149,15 @@ pub struct Ace {
     pub rights: Vec<Right>,
     /// Counts only for what is made in the directory later.
     pub only_inherited: bool,
+    /// Came from the directory when the file was made.
+    pub is_inherited: bool,
+}
+
+/// Whether the entries are in the order that `chmod +a` keeps: those of the file
+/// before inherited ones, and in both denials before permissions. In any other
+/// order it asks for the place of a new entry.
+pub(crate) fn is_canonical(entries: &[Ace]) -> bool {
+    entries.is_sorted_by_key(|ace| (ace.is_inherited, ace.allows))
 }
 
 /// Reads the text form that `acl_to_text` gives: a header, then one line per
@@ -180,11 +189,13 @@ fn parse_ace(line: &str) -> Option<Ace> {
         "deny" => false,
         _ => return None,
     };
+    let flags: Vec<&str> = flags.collect();
     Some(Ace {
         who,
         allows,
         rights: rights.split(',').filter_map(Right::from_word).collect(),
-        only_inherited: flags.any(|flag| flag == "only_inherit"),
+        only_inherited: flags.contains(&"only_inherit"),
+        is_inherited: flags.contains(&"inherited"),
     })
 }
 
@@ -252,23 +263,46 @@ mod tests {
                     who: Who::User(501),
                     allows: true,
                     rights: vec![Right::Read, Right::Write],
-                    only_inherited: false
+                    only_inherited: false,
+                    is_inherited: false
                 },
                 Ace {
                     who: Who::Group(12),
                     allows: false,
                     rights: vec![Right::Delete],
-                    only_inherited: false
+                    only_inherited: false,
+                    is_inherited: true
                 },
                 Ace {
                     who: Who::Unknown,
                     allows: true,
                     rights: vec![Right::Execute],
-                    only_inherited: true
+                    only_inherited: true,
+                    is_inherited: false
                 },
             ]
         );
         assert!(AccessList::Extended(list).has_entries());
+    }
+
+    #[test]
+    fn knows_the_order_that_chmod_keeps() {
+        let ace = |allows, is_inherited| Ace {
+            who: Who::Unknown,
+            allows,
+            rights: Vec::new(),
+            only_inherited: false,
+            is_inherited,
+        };
+        assert!(is_canonical(&[]));
+        assert!(is_canonical(&[
+            ace(false, false),
+            ace(true, false),
+            ace(false, true),
+            ace(true, true)
+        ]));
+        assert!(!is_canonical(&[ace(true, false), ace(false, false)]));
+        assert!(!is_canonical(&[ace(false, true), ace(false, false)]));
     }
 
     #[test]

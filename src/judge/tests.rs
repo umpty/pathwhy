@@ -446,6 +446,7 @@ fn macos_checks_new_directories_and_deletions_by_their_own_rights() {
         allows,
         rights: vec![right],
         only_inherited: false,
+        is_inherited: false,
     };
     machine.directory("/srv/d", 0o755, ANN, DEV).list = AccessList::Extended(vec![
         entry(true, Right::Append),
@@ -465,14 +466,19 @@ fn macos_checks_new_directories_and_deletions_by_their_own_rights() {
 }
 
 #[test]
-fn macos_deletes_what_is_behind_a_link_with_a_slash() {
+fn macos_makes_and_deletes_what_is_behind_a_link_with_a_slash() {
     let mut machine = Machine::new(Platform::MacOs);
     machine.directory("/srv/box", 0o777, 0, 0);
     machine.directory("/srv/box/empty", 0o755, 0, 0);
     machine.link("/srv/link", "box/empty", ANN);
     machine.link("/srv/loop", "loop", ANN);
+    machine.link("/srv/new", "/srv/box/new", ANN);
     let judgement = machine.judge(&bob(), Action::Delete, "/srv/link/");
     assert_eq!(judgement.verdict(), Verdict::Allowed);
+    let judgement = machine.judge(&bob(), Action::Create, "/srv/new/");
+    assert_eq!(judgement.verdict(), Verdict::Allowed);
+    let judgement = machine.judge(&bob(), Action::Create, "/srv/link/");
+    assert_eq!(blockers(&judgement), [("exists", "/srv/box/empty")]);
     let judgement = machine.judge(&bob(), Action::Delete, "/srv/loop/");
     assert_eq!(blockers(&judgement), [("too-many-symlinks", "/srv/loop")]);
     machine.platform = LINUX;

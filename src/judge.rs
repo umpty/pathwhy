@@ -699,6 +699,10 @@ impl<W: World> Walk<'_, W> {
         self.permit(&parent, &directory, Use::Enter);
         let entry = parent.join(name);
         match self.world.look(&entry) {
+            Ok(node) if node.kind == Kind::Link && self.is_behind(path) => {
+                let target = self.behind(&entry, &node)?;
+                return self.create(&target);
+            }
             Ok(node) => {
                 self.block(&entry, Some(&node), Rule::Exists(node.kind), Code::EEXIST);
                 return None;
@@ -739,8 +743,9 @@ impl<W: World> Walk<'_, W> {
             self.refuse_read_only(&parent, &directory);
         }
         let node = self.look(&entry)?;
-        if ends_in_slash(path) && node.kind == Kind::Link && !is_linux {
-            return self.delete_behind(&entry, &node);
+        if node.kind == Kind::Link && self.is_behind(path) {
+            let target = self.behind(&entry, &node)?;
+            return self.delete(&target);
         }
         if ends_in_slash(path) && !node.is_directory() {
             self.block(
@@ -782,8 +787,13 @@ impl<W: World> Walk<'_, W> {
         Some((parent, directory, Use::Remove))
     }
 
-    /// On macOS a slash after a link names the directory that it leads to.
-    fn delete_behind(&mut self, path: &Path, link: &Node) -> Option<(PathBuf, Node, Use)> {
+    /// On macOS a slash after a link names what it leads to, also when that is to be
+    /// made or removed.
+    fn is_behind(&self, path: &Path) -> bool {
+        self.platform == Platform::MacOs && ends_in_slash(path)
+    }
+
+    fn behind(&mut self, path: &Path, link: &Node) -> Option<PathBuf> {
         self.links += 1;
         if self.links > self.platform.most_links() {
             self.block(path, Some(link), Rule::TooManyLinks, Code::ELOOP);
@@ -791,7 +801,7 @@ impl<W: World> Walk<'_, W> {
         }
         let mut target = path.parent()?.join(self.target(path, link)?);
         target.push("");
-        self.delete(&target)
+        Some(target)
     }
 
     /// `check_sticky` of Linux.

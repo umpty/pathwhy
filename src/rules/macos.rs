@@ -181,6 +181,7 @@ pub(crate) mod tests {
                 .filter(|right| right.words().iter().any(|word| words.contains(word)))
                 .collect(),
             only_inherited: false,
+            is_inherited: false,
         };
         let mut entries = match &node.list {
             AccessList::Extended(entries) => entries.clone(),
@@ -201,6 +202,7 @@ pub(crate) mod tests {
             allows,
             rights: rights.to_vec(),
             only_inherited: false,
+            is_inherited: false,
         }
     }
 

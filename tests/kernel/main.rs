@@ -180,6 +180,10 @@ fn check(
     let verdict = answer["verdict"].as_str().expect("there is a verdict");
     let is_right = match verdict {
         "allowed" => real == "done",
+        // Removing `..` is always refused, and macOS first asks who may do it.
+        "denied" if cfg!(target_os = "macos") && answer["blockers"][0]["rule"] == "no-name" => {
+            real != "done"
+        }
         "denied" => answer["blockers"][0]["error"] == real,
         _ => {
             tally.unknown += 1;

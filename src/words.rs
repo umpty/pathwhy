@@ -376,13 +376,20 @@ impl<N: Names> Words<'_, N> {
                 uid,
                 words: rights,
                 is_first,
+                is_link,
             } => {
                 let entry = format!("user:{} allow {}", self.names.user(*uid)?, rights.join(","));
-                if *is_first {
-                    words(&["chmod", "+a#", "0", &entry], path)
-                } else {
-                    words(&["chmod", "+a", &entry], path)
+                let mut command = vec!["chmod"];
+                if *is_link {
+                    command.push("-h");
                 }
+                command.extend(if *is_first {
+                    &["+a#", "0"][..]
+                } else {
+                    &["+a"]
+                });
+                command.push(&entry);
+                words(&command, path)
             }
             Change::Flag {
                 path,

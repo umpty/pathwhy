@@ -6,9 +6,9 @@
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
-use crate::acl::{AccessList, PosixEntry, Right, Tag};
+use crate::acl::{AccessList, PosixEntry, Right, Tag, is_canonical};
 use crate::judge::{Judgement, Platform};
-use crate::node::{Mount, Node};
+use crate::node::{Kind, Mount, Node};
 use crate::perm::Perm;
 use crate::rule::{Basis, Class, Rule, Use};
 use crate::rules::{linux, macos};
@@ -44,8 +44,10 @@ pub enum Change {
         path: PathBuf,
         uid: u32,
         words: Vec<&'static str>,
-        /// Before every other entry, because one of them denies it.
+        /// Before every other entry, because one of them denies it, or because
+        /// they are in an order that `chmod +a` refuses.
         is_first: bool,
+        is_link: bool,
     },
     /// Clears flags, or sets them again after another change.
     Flag {
@@ -156,7 +158,13 @@ pub fn remedies(
             Rule::Sticky {
                 owner,
                 directory_owner,
-            } => changes.push(unstick(path, *owner, *directory_owner, subject, platform)),
+            } => changes.push(unstick(
+                (path, blocker.node.as_ref()),
+                *owner,
+                *directory_owner,
+                subject,
+                platform,
+            )),
             Rule::Immutable { cleared_by } | Rule::AppendOnly { cleared_by } => {
                 changes.insert(0, clear(path, cleared_by, platform, false));
             }
@@ -286,11 +294,18 @@ fn open(
 }
 
 /// On macOS an entry that allows the deletion counts for more than the sticky bit.
-fn unstick(path: &Path, owner: u32, holder: u32, subject: &Subject, platform: Platform) -> Remedy {
-    if platform == Platform::MacOs {
-        return allow_deletion(path, subject, false);
+fn unstick(
+    (path, node): (&Path, Option<&Node>),
+    owner: u32,
+    directory_owner: u32,
+    subject: &Subject,
+    platform: Platform,
+) -> Remedy {
+    if let (Platform::MacOs, Some(node)) = (platform, node) {
+        let words = vec![Right::Delete.word(false)];
+        return add_ace(path, node, subject, words, false);
     }
-    let mut uids = vec![owner, holder, 0];
+    let mut uids = vec![owner, directory_owner, 0];
     uids.dedup();
     if uids.first() == Some(&0) {
         uids.truncate(1);
@@ -301,12 +316,23 @@ fn unstick(path: &Path, owner: u32, holder: u32, subject: &Subject, platform: Pl
     })
 }
 
-fn allow_deletion(path: &Path, subject: &Subject, is_first: bool) -> Remedy {
+fn add_ace(
+    path: &Path,
+    node: &Node,
+    subject: &Subject,
+    words: Vec<&'static str>,
+    is_denied: bool,
+) -> Remedy {
+    let is_canonical = match &node.list {
+        AccessList::Extended(entries) => is_canonical(entries),
+        _ => true,
+    };
     Remedy::Change(Change::Ace {
         path: path.to_owned(),
         uid: subject.uid,
-        words: vec![Right::Delete.word(false)],
-        is_first,
+        words,
+        is_first: is_denied || !is_canonical,
+        is_link: node.kind == Kind::Link,
     })
 }
 
@@ -414,8 +440,14 @@ fn open_on_macos(
                 ..
             }) => add |= bit,
             Some(_) if *purpose == Use::Remove => {
-                let entry = judgement.entry.as_ref().map_or(path, |(entry, _)| entry);
-                remedies.push(allow_deletion(entry, subject, is_denied && entry == path));
+                // Allowed on the entry alone, and not for all of the directory.
+                let (entry, node) = match &judgement.entry {
+                    Some((entry, node)) => (entry.as_path(), node),
+                    None => (path, node),
+                };
+                let words = vec![Right::Delete.word(false)];
+                let is_denied = is_denied && entry == path;
+                remedies.push(add_ace(entry, node, subject, words, is_denied));
             }
             Some(_) => {
                 words.push(right.word(node.is_directory()));
@@ -442,12 +474,7 @@ fn open_on_macos(
         }));
     }
     if !words.is_empty() {
-        changes.push(Remedy::Change(Change::Ace {
-            path: path.to_owned(),
-            uid: subject.uid,
-            words,
-            is_first,
-        }));
+        changes.push(add_ace(path, node, subject, words, is_first));
     }
     changes.extend(remedies);
     changes

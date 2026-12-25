@@ -82,6 +82,7 @@ fn every_permission_has_a_sentence() {
             allows,
             rights: Vec::new(),
             only_inherited: false,
+            is_inherited: false,
         },
     };
     let mode = |class, has| Basis::Mode { class, has };

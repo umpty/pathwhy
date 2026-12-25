@@ -157,6 +157,7 @@ impl Machine {
                 uid,
                 words,
                 is_first,
+                ..
             } => {
                 let node = self.at(path);
                 crate::rules::macos::tests::add_entry(node, *uid, words, *is_first);
