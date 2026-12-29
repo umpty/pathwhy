@@ -77,12 +77,6 @@ Where something else has a say, the answer is `unknown` and names it: SELinux, a
 
 Not seen, and not mentioned in an answer, are Landlock, seccomp, a full disk, a quota, a program that is written to while it runs, the libraries that a program loads, and on macOS the signature of a program.
 
-### How it is tested
-
-`make kernel` makes random directory trees with owners, modes, access lists, flags, links and mounts, asks about random paths in them, and then really tries each access as each user. The answer and the error have to be the same every time. It also runs the suggested commands, and checks that they are enough and that no other user gained or lost anything, unless the output said so. On Linux 540,000 answers about 1,000 trees and on macOS 96,000 answers about 400 trees had no difference. A smaller number is compared with every change, on both systems.
-
-What random trees do not lead to is made by hand and compared in the same way: a chroot, mounts of a process alone, units that systemd shields, idmapped mounts, user namespaces, a container of Docker, a read-only snapshot, mergerfs, bindfs, a control group that refuses devices, very deep files, and files that no kernel runs.
-
 ## Development
 
 ```sh
